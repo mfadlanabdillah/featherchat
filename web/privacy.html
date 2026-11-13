@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#18a06e">
+<link rel="stylesheet" href="/mobile.css">
+<title>Feather · Privacy</title>
+<style>
+  .doc { max-width: 44rem; margin: 0 auto; padding: 24px 20px 64px; line-height: 1.55; }
+  .doc h1 { margin: 8px 0 4px; font-size: 1.6rem; }
+  .doc h2 { margin: 28px 0 8px; font-size: 1.05rem; }
+  .doc p, .doc li { color: #3b4250; }
+  .doc ul { padding-left: 20px; }
+  .doc a { color: #18a06e; }
+  .doc .back { display: inline-block; margin-bottom: 8px; }
+</style>
+</head>
+<body>
+<main class="doc">
+  <a class="back" href="/">← Back to Feather</a>
+  <h1>Privacy note</h1>
+  <p>Last updated: 13 November 2026. This note explains what this Feather hub
+  stores. The hub is run by its operator, not by a company.</p>
+
+  <h2>What is stored</h2>
+  <ul>
+    <li>Your display name, a salted hash of your PIN, and your account colour.</li>
+    <li>Every message you send, with the chat it belongs to and the time.</li>
+    <li>Read markers, reactions, and which chats you are a member of.</li>
+    <li>Session tokens, stored only as a SHA-256 digest, kept for 90 days.</li>
+  </ul>
+
+  <h2>What is not stored</h2>
+  <ul>
+    <li>No e-mail, phone number, address book, location, contact list or advertising ID.</li>
+    <li>No analytics, tracking pixels or third-party scripts.</li>
+    <li>No access log of who read which chat.</li>
+  </ul>
+
+  <h2>Who can read it</h2>
+  <p>There is no end-to-end encryption. Messages are stored as plain text on
+  this server, so the operator and anyone with access to the server's disk or
+  backups can read them. HTTPS protects messages only while they travel.</p>
+
+  <h2>Retention</h2>
+  <ul>
+    <li>Each chat keeps its newest 2,000 messages; older ones are deleted automatically.</li>
+    <li>Deleting a message removes it from the server. Deleting your account
+      removes your account, your messages, your sessions and the chats that
+      would be left empty.</li>
+    <li>The operator keeps backups; a deleted item can remain in a backup until
+      that backup is rotated out.</li>
+  </ul>
+
+  <h2>Your choices</h2>
+  <ul>
+    <li>Delete any message you sent, from the message menu.</li>
+    <li>Delete your account, with your PIN, from the profile sheet.</li>
+    <li>Sign out, which revokes the session token on the server.</li>
+  </ul>
+
+  <h2>Contact</h2>
+  <p>Ask the operator of this hub for access, correction or deletion requests.</p>
+</main>
+</body>
+</html>

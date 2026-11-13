@@ -115,8 +115,14 @@ notes and real calls are not in linked chats yet.
 - Windows may ask to allow Feather through the firewall the first time you host.
 - The phone page needs the hub to be awake. There is no push notification or
   offline queue yet.
-- The hub keeps the newest 8,000 messages in total. Back up the JSON file.
-- Accounts are a name and a PIN; there is no PIN recovery.
+- The hub keeps the newest 2,000 messages per chat. Back up the JSON file; the
+  installer adds a daily backup timer.
+- Accounts are a name and a PIN of at least 6 characters; there is no PIN recovery.
+- Sessions are random 256-bit tokens, stored hashed, and expire after 90 days.
+  Signing out revokes the token on the server.
+- Sign-ups can be closed, or gated behind an invite code (`--invite CODE`).
+- Without end-to-end encryption, the server can read stored messages. Encrypt
+  the disk or keep the hub on a machine you trust.
 
 ## Take a picture of the window
 

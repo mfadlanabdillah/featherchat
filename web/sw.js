@@ -1,5 +1,5 @@
 /* Feather shell cache. API calls always go to the network. */
-const CACHE = 'feather-shell-v2';
+const CACHE = 'feather-shell-v3';
 const SHELL = ['/', '/mobile.css', '/mobile.js', '/icon.svg', '/manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {

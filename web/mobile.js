@@ -17,8 +17,11 @@
     search: '',
     lastTyping: 0,
     lastKey: '',
-    polling: null,
+    polling: false,
     busy: false,
+    found: [],
+    invite: '',
+    results: null,
     installEvent: null,
     lastReadSent: {},
   };
@@ -42,6 +45,8 @@
     msgSheet: $('#msgSheet'), reactionRow: $('#reactionRow'),
     replyAction: $('#replyAction'), copyAction: $('#copyAction'), toast: $('#toast'),
     chatInfo: $('#chatInfo'),
+    findForm: $('#findForm'), findName: $('#findName'),
+    deleteAccount: $('#deleteAccount'), deleteAction: $('#deleteAction'),
   };
 
   const EMOJIS = ['👍', '❤️', '😂', '😮', '🙏', '🔥'];
@@ -82,6 +87,7 @@
       e.offline = true;
       throw e;
     }
+    if (res.status === 204) return {};
     let data = {};
     try { data = await res.json(); } catch (err) { /* empty body */ }
     if (!res.ok) {
@@ -112,12 +118,14 @@
     const name = el.authName.value.trim();
     const pin = el.authPin.value.trim();
     if (name.length < 2) { el.authError.textContent = 'Pick a name with at least 2 letters.'; return; }
-    if (pin.length < 4) { el.authError.textContent = 'Your PIN needs at least 4 characters.'; return; }
+    if (pin.length < 6) { el.authError.textContent = 'Your PIN needs at least 6 characters.'; return; }
     el.authSubmit.disabled = true;
     el.authError.textContent = '';
     try {
       const path = state.mode === 'signup' ? '/api/signup' : '/api/login';
-      const data = await api(path, { method: 'POST', body: JSON.stringify({ name, pin }) });
+      const payload = { name, pin };
+      if (state.mode === 'signup' && state.invite) payload.invite = state.invite;
+      const data = await api(path, { method: 'POST', body: JSON.stringify(payload) });
       state.token = data.token;
       state.me = data.me;
       localStorage.setItem(TOKEN_KEY, data.token);
@@ -138,7 +146,6 @@
     el.main.classList.remove('hidden');
     renderList();
     startPolling();
-    if (!state.polling) startPolling();
   }
 
   function showAuth(message) {
@@ -150,40 +157,49 @@
   }
 
   function signOut() {
+    if (state.token) {
+      const headers = { Authorization: 'Bearer ' + state.token };
+      fetch('/api/logout', { method: 'POST', headers, keepalive: true }).catch(() => {});
+    }
     localStorage.removeItem(TOKEN_KEY);
     state.token = '';
     state.me = null;
     state.snap = null;
     state.selected = null;
+    state.found = [];
     stopPolling();
     showAuth('');
     history.replaceState(null, '', location.pathname);
   }
 
   // ---------------------------------------------------------------- data
+  function applySnapshot(snap, initial = false) {
+    if (!snap || !snap.convs) return;
+    state.snap = snap;
+    if (snap.me) state.me = snap.me;
+    hideConn();
+    renderList();
+    if (state.selected) {
+      const conv = findConv(state.selected);
+      if (!conv) {
+        closeChat();
+      } else {
+        renderChatHeader(conv);
+        renderMessages(conv, false);
+        if (conv.unread > 0) markRead(conv);
+      }
+    }
+    if (initial) {
+      el.hubLine.textContent = (location.host || 'your space') + ' · your space';
+      updateProfile();
+    }
+  }
+
   async function refresh(initial = false) {
     if (state.busy || !state.token) return;
     state.busy = true;
     try {
-      const snap = await api('/api/state');
-      state.snap = snap;
-      if (snap.me) state.me = snap.me;
-      hideConn();
-      renderList();
-      if (state.selected) {
-        const conv = findConv(state.selected);
-        if (!conv) {
-          closeChat();
-        } else {
-          renderChatHeader(conv);
-          renderMessages(conv, false);
-          if (conv.unread > 0) markRead(conv);
-        }
-      }
-      if (initial) {
-        el.hubLine.textContent = (location.host || 'your space') + ' · your space';
-        updateProfile();
-      }
+      applySnapshot(await api('/api/state'), initial);
     } catch (err) {
       if (err.status === 401) {
         signOut();
@@ -198,15 +214,37 @@
     }
   }
 
-  function startPolling() {
-    if (state.polling) return;
-    state.polling = setInterval(() => {
-      if (!document.hidden && state.token) refresh();
-    }, 1600);
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
+
+  // Long poll: the hub answers the moment something changes, so a message
+  // arrives without waiting for a timer. A quiet client costs one request
+  // every 25 seconds.
+  async function startPolling() {
+    if (state.polling) return;
+    state.polling = true;
+    while (state.polling && state.token) {
+      try {
+        const snap = await api('/api/wait?rev=' + (state.snap ? state.snap.rev : 0));
+        if (snap && snap.convs) applySnapshot(snap);
+        else await refresh();
+      } catch (err) {
+        if (err.status === 401) {
+          signOut();
+          showAuth('Please sign in again.');
+          return;
+        }
+        showConn(err.offline ? 'Offline — retrying…' : 'Reconnecting…');
+        await sleep(2500);
+      }
+      if (document.hidden) await sleep(1000);
+    }
+    state.polling = false;
+  }
+
   function stopPolling() {
-    if (state.polling) clearInterval(state.polling);
-    state.polling = null;
+    state.polling = false;
   }
 
   function showConn(text) {
@@ -260,6 +298,21 @@
   function renderList() {
     if (!state.snap) return;
     const q = state.search.trim().toLowerCase();
+    if (q.length >= 2 && state.results) {
+      el.chatList.innerHTML = state.results.map((r) => `
+        <button class="chat-row" data-id="${r.conv}">
+          <span class="avatar" style="background:${colorOf(0x347868)}">${esc(initials(r.title))}</span>
+          <span class="chat-main">
+            <span class="chat-line1">
+              <span class="chat-name">${esc(r.title)}</span>
+              <span class="chat-time">${esc(listTime(r.at))}</span>
+            </span>
+            <span class="chat-preview"><p>${esc(r.from_name)}: ${esc(r.text)}</p></span>
+          </span>
+        </button>`).join('');
+      el.emptyList.classList.toggle('hidden', state.results.length > 0);
+      return;
+    }
     const convs = state.snap.convs.filter((c) => {
       if (!q) return true;
       if (c.title.toLowerCase().includes(q)) return true;
@@ -311,8 +364,25 @@
     if (row) openChat(Number(row.dataset.id));
   });
 
+  let searchTimer = 0;
   el.search.addEventListener('input', () => {
     state.search = el.search.value;
+    const q = state.search.trim();
+    clearTimeout(searchTimer);
+    if (q.length < 2) {
+      state.results = null;
+      renderList();
+      return;
+    }
+    searchTimer = setTimeout(async () => {
+      try {
+        const data = await api('/api/search?q=' + encodeURIComponent(q));
+        state.results = data.results || [];
+      } catch (err) {
+        state.results = [];
+      }
+      renderList();
+    }, 300);
     renderList();
   });
 
@@ -419,7 +489,10 @@
     state.lastKey = key;
 
     const nearBottom = el.messages.scrollHeight - el.messages.scrollTop - el.messages.clientHeight < 140;
-    let html = '';
+    const firstId = list.length ? list[0].id : 0;
+    let html = conv.has_more
+      ? `<button id="loadEarlier" class="load-earlier" data-before="${firstId}">Load earlier messages</button>`
+      : '';
     let lastDay = '';
     let lastSender = '';
     for (const m of list) {
@@ -564,19 +637,42 @@
 
   el.newChat.addEventListener('click', () => {
     state.picked.clear();
+    state.found = [];
+    el.findName.value = '';
     el.groupName.value = '';
     renderPeople();
     openSheet(el.newSheet);
   });
 
+  el.findForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = el.findName.value.trim();
+    if (name.length < 2) { toast('Type at least 2 letters of the name'); return; }
+    try {
+      const data = await api('/api/lookup', { method: 'POST', body: JSON.stringify({ name }) });
+      state.found = data.people || [];
+      if (!state.found.length) toast('No one here has that name');
+      else if (state.found.length === 1) state.picked.add(state.found[0].id);
+      renderPeople();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  function contacts() {
+    const base = (state.snap ? state.snap.people : []).filter((p) => !state.me || p.id !== state.me.id);
+    const extra = state.found.filter((p) => !base.some((b) => b.id === p.id));
+    return base.concat(extra);
+  }
+
   function renderPeople() {
-    const people = (state.snap ? state.snap.people : []).filter((p) => !state.me || p.id !== state.me.id);
+    const people = contacts();
     el.peopleList.innerHTML = people.length ? people.map((p) => `
       <button class="person ${state.picked.has(p.id) ? 'picked' : ''}" data-id="${esc(p.id)}">
         <span class="avatar small" style="background:${colorOf(p.color)}">${esc(initials(p.name))}</span>
         <span class="pname">${esc(p.name)}${p.online ? ' · online' : ''}</span>
         <span class="check">${state.picked.has(p.id) ? '✓' : ''}</span>
-      </button>`).join('') : '<p class="sheet-sub">No one else has joined this space yet. Share the hub address from your computer.</p>';
+      </button>`).join('') : '<p class="sheet-sub">No contacts yet. Search a name above to start the first chat.</p>';
     el.groupNameWrap.classList.toggle('hidden', state.picked.size < 2);
     el.startChat.disabled = state.picked.size === 0;
     el.startChat.textContent = state.picked.size > 1 ? `Start group (${state.picked.size})` : 'Start chat';
@@ -653,14 +749,34 @@
 
   // message actions
   el.messages.addEventListener('click', (e) => {
+    const earlier = e.target.closest('#loadEarlier');
+    if (earlier) {
+      loadEarlier(earlier.dataset.before);
+      return;
+    }
     const bubble = e.target.closest('.bubble');
     if (!bubble) return;
     const conv = findConv(state.selected);
     const msg = conv && conv.messages.find((m) => m.id === Number(bubble.dataset.id));
     if (!msg) return;
     state.actionMsg = msg;
+    const mine = !!(state.me && msg.from === state.me.id);
+    el.deleteAction.classList.toggle('hidden', !mine);
     openSheet(el.msgSheet);
   });
+
+  async function loadEarlier(before) {
+    const conv = findConv(state.selected);
+    if (!conv) return;
+    try {
+      const data = await api('/api/messages?conv=' + conv.id + '&before=' + before);
+      conv.messages = (data.messages || []).concat(conv.messages);
+      conv.has_more = !!data.has_more;
+      renderMessages(conv, false);
+    } catch (err) {
+      toast(err.message);
+    }
+  }
 
   el.reactionRow.innerHTML = EMOJIS.map((emoji) => `<button data-emoji="${esc(emoji)}">${esc(emoji)}</button>`).join('');
 
@@ -697,9 +813,42 @@
     closeSheets();
   });
 
+  el.deleteAction.addEventListener('click', async () => {
+    if (!state.actionMsg) return;
+    if (!window.confirm('Delete this message for everyone? This cannot be undone.')) return;
+    try {
+      await api('/api/delete-message', {
+        method: 'POST',
+        body: JSON.stringify({ id: state.actionMsg.id }),
+      });
+      closeSheets();
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  el.deleteAccount.addEventListener('click', async () => {
+    const pin = window.prompt('Delete your account and all your messages? Type your PIN to confirm.');
+    if (!pin) return;
+    try {
+      await api('/api/delete-account', {
+        method: 'POST',
+        body: JSON.stringify({ pin }),
+      });
+      closeSheets();
+      signOut();
+      toast('Account deleted');
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
   // ---------------------------------------------------------------- boot
   function boot() {
     setAuthMode('signup');
+    const params = new URLSearchParams(location.search);
+    state.invite = params.get('invite') || '';
     if (!state.token) {
       showAuth('');
     } else {

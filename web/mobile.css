@@ -363,6 +363,21 @@ button { cursor: pointer; border: 0; background: none; }
   display: block; width: 100%; text-align: left; padding: 14px 4px;
   border-top: 1px solid var(--line); font-size: 15px;
 }
+.sheet-action.danger { color: var(--danger); }
+
+.find-form { display: flex; gap: 8px; margin: 4px 0 12px; }
+.find-form input {
+  flex: 1; min-width: 0; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--panel-2); color: inherit; font: inherit;
+}
+.find-form button {
+  padding: 10px 14px; border-radius: 10px; background: var(--panel-2);
+  border: 1px solid var(--line); color: inherit; font-size: 13.5px;
+}
+.load-earlier {
+  display: block; margin: 4px auto 14px; padding: 7px 14px; border-radius: 999px;
+  background: var(--panel-2); color: var(--weak); font-size: 12.5px;
+}
 
 .toast {
   position: absolute; left: 50%; bottom: calc(90px + env(safe-area-inset-bottom));

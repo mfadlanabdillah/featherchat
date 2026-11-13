@@ -106,13 +106,17 @@ page appears. Create the first account, send a test message, then open the page
 on a phone (same address) and confirm the message is there. That phone test is
 the part a terminal cannot prove.
 
-When the person has their account, close sign-ups:
+When the person has their account, close sign-ups (or gate them with an invite
+code, which is friendlier for a group):
 
 ```bash
 sudo bash deploy/install.sh deploy --domain chat.example.com --signup closed
+sudo bash deploy/install.sh deploy --domain chat.example.com --invite my-code
 ```
 
 The first account can always be created, so this cannot lock an empty server.
+The native install also enables `feather-backup.timer` (daily, newest 14 kept in
+`/var/backups/feather/`). Check it with `systemctl list-timers feather-backup`.
 
 ## If something fails
 

@@ -19,7 +19,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 SERVICE_NAME="feather"
 DEFAULT_PORT=8777
 DATA_DIR="/var/lib/feather"
@@ -37,6 +37,7 @@ DOMAIN=""
 EMAIL=""
 PORT="$DEFAULT_PORT"
 SIGNUP="open"
+INVITE=""
 PROXY="yes"
 ASSUME_YES=0
 PURGE=0
@@ -95,6 +96,7 @@ Options:
                       Without it the hub is served on a plain port.
   --email ADDRESS     Contact address for the HTTPS certificate (optional).
   --signup open|closed  Whether strangers can make accounts (default open).
+  --invite CODE       Require this code to create an account.
   --mode auto|docker|native
                       auto uses Docker when it is already installed,
                       otherwise a native systemd service (default auto).
@@ -198,6 +200,7 @@ while [ "$#" -gt 0 ]; do
         --email) need_value "$@"; EMAIL="$2"; shift 2 ;;
         --port) need_value "$@"; PORT="$2"; shift 2 ;;
         --signup) need_value "$@"; SIGNUP="$2"; shift 2 ;;
+        --invite) need_value "$@"; INVITE="$2"; shift 2 ;;
         --mode) need_value "$@"; MODE="$2"; shift 2 ;;
         --no-proxy) PROXY="no"; shift ;;
         --no-docker) MODE="native"; shift ;;
@@ -370,6 +373,8 @@ do_uninstall() {
 
     if systemctl cat "${SERVICE_NAME}.service" >/dev/null 2>&1; then
         systemctl disable --now "$SERVICE_NAME" 2>/dev/null || true
+        systemctl disable --now feather-backup.timer 2>/dev/null || true
+        rm -f /etc/systemd/system/feather-backup.timer /etc/systemd/system/feather-backup.service
         rm -f "$UNIT_FILE"
         rm -rf "${UNIT_FILE}.d"
         systemctl daemon-reload
@@ -521,6 +526,7 @@ write_env_file() {
         echo "# Written by deploy/install.sh"
         echo "FEATHER_DOMAIN=${DOMAIN}"
         echo "FEATHER_SIGNUP=${SIGNUP}"
+        [ -n "$INVITE" ] && echo "FEATHER_INVITE=${INVITE}"
     } >"$env_file"
     chmod 600 "$env_file"
 }
@@ -635,6 +641,7 @@ Environment=FEATHER_BIND=${bind}
 Environment=FEATHER_PORT=${PORT}
 Environment=FEATHER_DATA=${DATA_DIR}/hub.json
 Environment=FEATHER_SIGNUP=${SIGNUP}
+${INVITE:+Environment=FEATHER_INVITE=${INVITE}}
 ExecStart=${INSTALL_BIN}
 Restart=always
 RestartSec=2
@@ -676,8 +683,40 @@ UNIT
 
     step "Start on boot"
     systemctl is-enabled "$SERVICE_NAME" >/dev/null 2>&1 && ok "Feather starts automatically after a reboot."
+    install_backup_timer
 
     summary
+}
+
+# A messenger without a backup is one bad disk away from losing every chat.
+install_backup_timer() {
+    cat >/etc/systemd/system/feather-backup.service <<UNIT
+[Unit]
+Description=Feather chat backup
+After=${SERVICE_NAME}.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash ${APP_DIR}/deploy/install.sh backup
+UNIT
+    cat >/etc/systemd/system/feather-backup.timer <<UNIT
+[Unit]
+Description=Daily Feather chat backup
+
+[Timer]
+OnCalendar=*-*-* 04:17:00
+Persistent=true
+RandomizedDelaySec=600
+
+[Install]
+WantedBy=timers.target
+UNIT
+    systemctl daemon-reload
+    if systemctl enable --now feather-backup.timer >/dev/null 2>&1; then
+        ok "Daily backup enabled (04:17, newest 14 kept)."
+    else
+        warn "Could not enable the backup timer; run 'bash deploy/install.sh backup' yourself."
+    fi
 }
 
 install_caddy() {

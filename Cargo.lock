@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "feather-chat"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "eframe",
@@ -716,8 +716,9 @@ dependencies = [
 
 [[package]]
 name = "feather-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
+ "getrandom 0.3.4",
  "rustls",
  "serde",
  "serde_json",

@@ -13,6 +13,8 @@ Environment=FEATHER_PORT=8777
 Environment=FEATHER_DATA=/var/lib/feather/hub.json
 # Change to "closed" once everyone has made an account.
 Environment=FEATHER_SIGNUP=open
+# Optional: require a code to create an account.
+# Environment=FEATHER_INVITE=change-me
 ExecStart=/usr/local/bin/feather-hub
 Restart=always
 RestartSec=2

@@ -37,13 +37,14 @@
         </label>
         <label class="field">
           <span>PIN</span>
-          <input id="authPin" name="pin" type="password" inputmode="numeric" maxlength="12" placeholder="4+ characters" autocomplete="current-password" required>
+          <input id="authPin" name="pin" type="password" inputmode="numeric" maxlength="32" placeholder="6+ characters" autocomplete="current-password" required>
         </label>
         <p id="authError" class="auth-error" role="alert"></p>
         <button id="authSubmit" class="primary" type="submit">Create my account</button>
       </form>
 
-      <p class="fineprint">This space lives on your own hub. No ads, no tracking, no cloud.</p>
+      <p class="fineprint">This space lives on your own hub. No ads, no tracking, no cloud.
+        <a href="/terms">Terms</a> · <a href="/privacy">Privacy</a></p>
     </div>
   </section>
 
@@ -119,7 +120,11 @@
   <div id="newSheet" class="sheet hidden" role="dialog" aria-modal="true">
     <div class="sheet-grip"></div>
     <h2>New chat</h2>
-    <p class="sheet-sub">Pick one person for a direct chat, or several for a group.</p>
+    <p class="sheet-sub">Pick a contact, or search the space by exact name.</p>
+    <form id="findForm" class="find-form">
+      <input id="findName" type="search" maxlength="28" placeholder="Find someone by name" autocomplete="off">
+      <button type="submit">Find</button>
+    </form>
     <div id="peopleList" class="people-list"></div>
     <label class="field group-name hidden" id="groupNameWrap">
       <span>Group name <em>optional</em></span>
@@ -140,6 +145,7 @@
     </div>
     <button id="installBtn" class="secondary hidden">Add to home screen</button>
     <button id="signOut" class="secondary danger">Sign out</button>
+    <button id="deleteAccount" class="secondary danger">Delete my account…</button>
     <p class="fineprint">Feather keeps chats small: text, replies, reactions and receipts.</p>
   </div>
 
@@ -148,6 +154,7 @@
     <div id="reactionRow" class="reaction-row"></div>
     <button id="replyAction" class="sheet-action">Reply</button>
     <button id="copyAction" class="sheet-action">Copy text</button>
+    <button id="deleteAction" class="sheet-action danger hidden">Delete message</button>
   </div>
 
   <div id="toast" class="toast"></div>

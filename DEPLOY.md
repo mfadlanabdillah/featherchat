@@ -275,10 +275,11 @@ address.
   Debian base; the native install avoids that. A 1 GB VPS is plenty for a
   circle of friends.
 - **Backups matter.** Everything is in one JSON file. There is no other copy.
-- **Messages are capped.** The hub keeps the newest 8,000 messages in total and
-  shows the newest 300 per chat; older ones are dropped to keep it light.
-- **No push notifications.** The phone page refreshes while it is open. If the
-  phone is asleep or the page is closed, nothing pops up until it is opened.
+  The native install adds a daily `feather-backup.timer`; keep the newest 14.
+- **Messages are capped.** The hub keeps the newest 2,000 messages per chat and
+  sends the newest 50 to a phone; older pages load on demand.
+- **No push notifications.** The page updates the moment a message arrives while
+  it is open, using a long poll. A sleeping phone does not wake up.
 - **One hub.** Accounts live on your server. There is no federation and no
   import from another messenger.
 - **No PIN recovery.** A forgotten PIN means making a new account. That is the
@@ -290,9 +291,13 @@ Good:
 
 - HTTPS between people's browsers and the server, with a real certificate.
 - PINs are stored as salted, many-round SHA-256 hashes, not plain text.
-- Login attempts are limited per address; ten wrong tries pause that address
-  for ten minutes.
-- Session tokens are stored on the server only as digests.
+- Login attempts are limited per address and per account name; ten wrong tries
+  pause that bucket for ten minutes.
+- Session tokens are 256 random bits from the OS, stored on the server only as
+  digests, and expire after 90 days. Signing out revokes one on the server.
+- Every account can delete its own messages and its whole account.
+- The hub refuses to start on a corrupt data file instead of silently starting
+  empty, and writes with fsync before it answers.
 - The hub runs as an unprivileged user and writes only its data folder.
 - No third-party analytics, ads or external calls from the page.
 
@@ -302,10 +307,9 @@ Not there yet:
   them in transit, not from the server itself.
 - The hop from Caddy to the hub is plain HTTP on loopback or a private Docker
   network. That is normal for a self-hosted small app, but it is not E2E.
-- Tokens do not expire on a timer. Signing out on a phone forgets the token
-  there; removing a person entirely is not a feature yet.
 - Anyone with the address can try to sign up until you set
-  `FEATHER_SIGNUP=closed`. Do that after your circle joins.
+  `FEATHER_SIGNUP=closed` or add `--invite CODE`. The first account can always
+  be created.
 - No media, voice notes or real calls in linked chats.
 
 For a trusted circle this is a reasonable small server. For strangers, public
