@@ -88,7 +88,7 @@ Use **Add to Home screen** in the phone browser to keep Feather one tap away.
 - Accounts with a name and PIN
 - Direct chats and group chats
 - Text messages, delivered through the hub
-- Photos, voice notes and short videos (4 MB each)
+- Photos, voice notes and short videos (4 MB each, thumbnails, seekable audio)
 - Typing indicators
 - Delivered / read receipts
 - Replies and emoji reactions

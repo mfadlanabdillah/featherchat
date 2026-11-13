@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The version the health endpoint reports and the server logs on start.
-pub const VERSION: &str = "1.3.0";
+pub const VERSION: &str = "1.4.0";
 
 // ---------------------------------------------------------------- data model
 
@@ -63,6 +63,8 @@ pub struct StoredMessage {
     pub reactions: Vec<Reaction>,
     #[serde(default)]
     pub blob: Option<BlobRef>,
+    #[serde(default)]
+    pub thumb: Option<BlobRef>,
 }
 
 /// A photo, voice note or video that travels with one message.
@@ -89,6 +91,8 @@ pub struct BlobView {
     pub mime: String,
     pub size: u64,
     pub name: String,
+    #[serde(default)]
+    pub thumb_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -929,6 +933,8 @@ struct Request {
     /// Address reported by the tunnel. Only trusted when the TCP peer is
     /// loopback, which is how the hub listens behind Cloudflare.
     client_ip: Option<String>,
+    /// `Range: bytes=...` for media playback. Only one range is supported.
+    range: Option<String>,
 }
 
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
@@ -961,6 +967,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let mut content_length = 0usize;
     let mut token = None;
     let mut client_ip = None;
+    let mut range = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let k = k.trim().to_ascii_lowercase();
@@ -972,6 +979,8 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
                     .strip_prefix("Bearer ")
                     .or_else(|| v.strip_prefix("bearer "))
                     .map(|s| s.trim().to_owned());
+            } else if k == "range" {
+                range = Some(v.to_owned());
             } else if k == "cf-connecting-ip" || k == "x-forwarded-for" {
                 let first = v.split(',').next().unwrap_or("").trim();
                 if !first.is_empty() && first.len() <= 45 {
@@ -1008,6 +1017,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         token,
         body,
         client_ip,
+        range,
     })
 }
 
@@ -1030,6 +1040,12 @@ fn serve_one(mut stream: TcpStream, shared: &Shared, peer: IpAddr) -> std::io::R
     let body_text = String::from_utf8_lossy(&req.body).to_string();
     if req.method == "OPTIONS" {
         return write_response(&mut stream, "204 No Content", "text/plain", b"");
+    }
+
+    if req.method == "GET" && path.starts_with("/api/blob/") {
+        let (status, ctype, body, extra) =
+            api_blob(shared, &path, query, req.range.as_deref());
+        return write_response_with(&mut stream, status, ctype, &body, &extra);
     }
 
     let (status, ctype, body) = match (req.method.as_str(), path.as_str()) {
@@ -1111,9 +1127,6 @@ fn serve_one(mut stream: TcpStream, shared: &Shared, peer: IpAddr) -> std::io::R
         ("POST", "/api/delete-account") => {
             api_delete_account(shared, req.token.as_deref(), &body_text)
         }
-        _ if req.method == "GET" && path.starts_with("/api/blob/") => {
-            api_blob(shared, &path, query)
-        }
         _ => (
             "404 Not Found",
             "application/json",
@@ -1161,11 +1174,28 @@ fn write_response(
     ctype: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
+    write_response_with(stream, status, ctype, body, &[])
+}
+
+fn write_response_with(
+    stream: &mut TcpStream,
+    status: &str,
+    ctype: &str,
+    body: &[u8],
+    extra: &[(String, String)],
+) -> std::io::Result<()> {
+    let mut extra_headers = String::new();
+    for (name, value) in extra {
+        extra_headers.push_str(name);
+        extra_headers.push_str(": ");
+        extra_headers.push_str(value);
+        extra_headers.push_str("\r\n");
+    }
     // No wildcard CORS: the phone page is served from this same origin, and
     // the desktop client is not a browser. A stranger's web page should not be
     // able to read a local hub's answers.
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nStrict-Transport-Security: max-age=31536000\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nStrict-Transport-Security: max-age=31536000\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\r\n{extra_headers}\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -1410,6 +1440,15 @@ fn message_view(inner: &Inner, conv: &Conversation, m: &StoredMessage, me: &str)
                 mime: b.mime.clone(),
                 size: b.size,
                 name: b.name.clone(),
+                thumb_url: m.thumb.as_ref().map(|t| {
+                    let expires = now() + 3600;
+                    format!(
+                        "/api/blob/{}?e={}&s={}",
+                        t.id,
+                        expires,
+                        blob_sign(&inner.blob_secret, &t.id, expires)
+                    )
+                }),
             }
         }),
     }
@@ -1916,12 +1955,72 @@ fn strip_jpeg_metadata(bytes: &[u8]) -> Vec<u8> {
     bytes.to_vec()
 }
 
+/// PNG text/EXIF/time chunks are metadata, not pixels. Drop them so a photo
+/// cannot carry a location or a device name. Unknown structure means the file
+/// is left alone rather than damaged.
+fn strip_png_metadata(bytes: &[u8]) -> Vec<u8> {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if !bytes.starts_with(&SIGNATURE) {
+        return bytes.to_vec();
+    }
+    let mut out = SIGNATURE.to_vec();
+    let mut i = 8usize;
+    while i + 12 <= bytes.len() {
+        let length = u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        if i + 12 + length > bytes.len() {
+            return bytes.to_vec();
+        }
+        let kind = &bytes[i + 4..i + 8];
+        let drop = matches!(kind, b"eXIf" | b"tEXt" | b"iTXt" | b"zTXt" | b"tIME");
+        if !drop {
+            out.extend_from_slice(&bytes[i..i + 12 + length]);
+        }
+        i += 12 + length;
+        if kind == b"IEND" {
+            return out;
+        }
+    }
+    bytes.to_vec()
+}
+
+/// WebP keeps EXIF and XMP in their own chunks. Rebuild the RIFF container
+/// without them.
+fn strip_webp_metadata(bytes: &[u8]) -> Vec<u8> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return bytes.to_vec();
+    }
+    let mut body: Vec<u8> = Vec::new();
+    let mut i = 12usize;
+    while i + 8 <= bytes.len() {
+        let length = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap()) as usize;
+        let padded = length + (length & 1);
+        if i + 8 + padded > bytes.len() {
+            return bytes.to_vec();
+        }
+        let kind = &bytes[i..i + 4];
+        if kind != b"EXIF" && kind != b"XMP " {
+            body.extend_from_slice(&bytes[i..i + 8 + padded]);
+        }
+        i += 8 + padded;
+    }
+    if body.is_empty() {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(body.len() + 12);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    out.extend_from_slice(&body);
+    out
+}
+
 fn dead_blobs(store: &Store) -> Vec<String> {
     use std::collections::HashSet;
     let referenced: HashSet<&str> = store
         .msgs
         .iter()
-        .filter_map(|m| m.blob.as_ref().map(|b| b.id.as_str()))
+        .flat_map(|m| [m.blob.as_ref(), m.thumb.as_ref()])
+        .filter_map(|b| b.map(|b| b.id.as_str()))
         .collect();
     store
         .blobs
@@ -1966,10 +2065,11 @@ fn api_upload(
     if !blob_magic_ok(&mime, body) {
         return json_err("Those bytes are not the file type they claim to be.");
     }
-    let stored = if mime == "image/jpeg" {
-        strip_jpeg_metadata(body)
-    } else {
-        body.to_vec()
+    let stored = match mime.as_str() {
+        "image/jpeg" => strip_jpeg_metadata(body),
+        "image/png" => strip_png_metadata(body),
+        "image/webp" => strip_webp_metadata(body),
+        _ => body.to_vec(),
     };
     let id = hex(&Sha256::digest(&stored));
     let mut inner = shared.inner.lock().unwrap();
@@ -2014,14 +2114,20 @@ fn api_upload(
     json_ok(&reply.to_string())
 }
 
-fn api_blob(shared: &Shared, path: &str, query: &str) -> (&'static str, &'static str, Vec<u8>) {
+fn api_blob(
+    shared: &Shared,
+    path: &str,
+    query: &str,
+    range: Option<&str>,
+) -> (&'static str, &'static str, Vec<u8>, Vec<(String, String)>) {
+    let ranges = vec![("Accept-Ranges".to_owned(), "bytes".to_owned())];
     let id = path.trim_start_matches("/api/blob/");
     if id.len() != 64 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
-        return ("404 Not Found", "application/json", br#"{"error":"Not found"}"#.to_vec());
+        return ("404 Not Found", "application/json", br#"{"error":"Not found"}"#.to_vec(), ranges);
     }
     let expires: i64 = match query_value(query, "e").and_then(|v| v.parse().ok()) {
         Some(v) => v,
-        None => return ("403 Forbidden", "text/plain", b"Bad link".to_vec()),
+        None => return ("403 Forbidden", "text/plain", b"Bad link".to_vec(), ranges),
     };
     let signature = query_value(query, "s").unwrap_or_default();
     let (secret, meta) = {
@@ -2032,19 +2138,60 @@ fn api_blob(shared: &Shared, path: &str, query: &str) -> (&'static str, &'static
         )
     };
     if expires < now() {
-        return ("403 Forbidden", "text/plain", b"Link expired".to_vec());
+        return ("403 Forbidden", "text/plain", b"Link expired".to_vec(), ranges);
     }
     let want = blob_sign(&secret, id, expires);
     if !same_bytes(want.as_bytes(), signature.as_bytes()) {
-        return ("403 Forbidden", "text/plain", b"Bad link".to_vec());
+        return ("403 Forbidden", "text/plain", b"Bad link".to_vec(), ranges);
     }
     let Some(meta) = meta else {
-        return ("404 Not Found", "application/json", br#"{"error":"Not found"}"#.to_vec());
+        return ("404 Not Found", "application/json", br#"{"error":"Not found"}"#.to_vec(), ranges);
     };
-    match std::fs::read(blob_path(shared, id)) {
-        Ok(bytes) => ("200 OK", blob_mime_static(&meta.mime), bytes),
-        Err(_) => ("404 Not Found", "application/json", br#"{"error":"Not found"}"#.to_vec()),
+    let bytes = match std::fs::read(blob_path(shared, id)) {
+        Ok(b) => b,
+        Err(_) => {
+            return ("404 Not Found", "application/json", br#"{"error":"Not found"}"#.to_vec(), ranges)
+        }
+    };
+    let ctype = blob_mime_static(&meta.mime);
+    let total = bytes.len();
+    let Some(spec) = range.and_then(|value| value.strip_prefix("bytes=")) else {
+        return ("200 OK", ctype, bytes, ranges);
+    };
+    if spec.contains(',') {
+        return ("200 OK", ctype, bytes, ranges);
     }
+    let (start, end) = match spec.split_once('-') {
+        Some((a, b)) if a.is_empty() => {
+            let tail: usize = b.trim().parse().unwrap_or(0);
+            (total.saturating_sub(tail), total.saturating_sub(1))
+        }
+        Some((a, b)) => {
+            let start: usize = a.trim().parse().unwrap_or(0);
+            let end = if b.trim().is_empty() {
+                total.saturating_sub(1)
+            } else {
+                b.trim()
+                    .parse::<usize>()
+                    .unwrap_or(total.saturating_sub(1))
+                    .min(total.saturating_sub(1))
+            };
+            (start, end)
+        }
+        None => return ("200 OK", ctype, bytes, ranges),
+    };
+    if start >= total || start > end {
+        let mut extra = ranges;
+        extra.push(("Content-Range".to_owned(), format!("bytes */{total}")));
+        return ("416 Range Not Satisfiable", ctype, Vec::new(), extra);
+    }
+    let slice = bytes[start..=end].to_vec();
+    let mut extra = ranges;
+    extra.push((
+        "Content-Range".to_owned(),
+        format!("bytes {start}-{end}/{total}"),
+    ));
+    ("206 Partial Content", ctype, slice, extra)
 }
 
 fn blob_mime_static(mime: &str) -> &'static str {
@@ -2507,6 +2654,8 @@ struct SendReq {
     reply_to: Option<u64>,
     #[serde(default)]
     blob: Option<BlobRef>,
+    #[serde(default)]
+    thumb: Option<BlobRef>,
 }
 
 fn api_message(shared: &Shared, token: Option<&str>, body: &str) -> (&'static str, &'static str, Vec<u8>) {
@@ -2549,6 +2698,16 @@ fn api_message(shared: &Shared, token: Option<&str>, body: &str) -> (&'static st
         }
         None => None,
     };
+    let thumb = match &req.thumb {
+        Some(t) => {
+            let known = inner.store.blobs.iter().any(|m| m.id == t.id);
+            if !known || !t.mime.starts_with("image/") {
+                return json_err("That thumbnail is not available.");
+            }
+            Some(t.clone())
+        }
+        None => None,
+    };
     let label = match blob.as_ref().map(|b| b.mime.as_str()) {
         Some(m) if m.starts_with("image/") => "[photo]",
         Some(m) if m.starts_with("audio/") => "[voice note]",
@@ -2572,6 +2731,7 @@ fn api_message(shared: &Shared, token: Option<&str>, body: &str) -> (&'static st
         reply_to: req.reply_to,
         reactions: Vec::new(),
         blob,
+        thumb,
     });
     // Keep the newest page per chat. The old global cap let one busy chat
     // push another chat's history out.
@@ -3492,6 +3652,7 @@ mod tests {
                 reply_to: None,
                 reactions: Vec::new(),
                 blob: None,
+                thumb: None,
             })
             .collect();
         store.msgs.push(StoredMessage {
@@ -3503,6 +3664,7 @@ mod tests {
             reply_to: None,
             reactions: Vec::new(),
             blob: None,
+            thumb: None,
         });
         trim_conversation(&mut store, 7);
         assert_eq!(
@@ -3544,6 +3706,7 @@ mod tests {
                 reply_to: None,
                 reactions: Vec::new(),
                 blob: None,
+                thumb: None,
             })
             .collect();
         let inner = inner_with(store);
@@ -3882,6 +4045,25 @@ mod tests {
         (status, text)
     }
 
+    fn raw_get(base: &str, path: &str, extra: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(base).unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: {base}\r\nConnection: close\r\n{extra}\r\n"
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (status, text)
+    }
+
     #[test]
     fn a_photo_round_trips_through_a_signed_link() {
         let (hub, base, dir) = test_hub("media", true, "");
@@ -3902,10 +4084,21 @@ mod tests {
         let id = uploaded["blob"]["id"].as_str().unwrap().to_owned();
         assert!(dir.join("blobs").join(&id).exists());
 
+        let (status, thumb_text) = raw_post(
+            &base,
+            "/api/upload?mime=image/png&name=thumb.png",
+            &ava.token,
+            &png,
+        );
+        assert_eq!(status, 200, "{thumb_text}");
+        let thumb: serde_json::Value =
+            serde_json::from_str(thumb_text.split_once("\r\n\r\n").unwrap().1).unwrap();
+
         let message = serde_json::json!({
             "conv": conv,
             "text": "",
-            "blob": { "id": id, "mime": "image/png", "size": png.len(), "name": "tiny.png" }
+            "blob": { "id": id, "mime": "image/png", "size": png.len(), "name": "tiny.png" },
+            "thumb": thumb["blob"].clone()
         })
         .to_string();
         let (status, text) = request(
@@ -3928,6 +4121,17 @@ mod tests {
 
         let (status, _) = request(&base, "GET", &view.url, None, None).unwrap();
         assert_eq!(status, 200, "a signed link loads without a token");
+        let thumb_url = view.thumb_url.as_ref().expect("the thumbnail link is present");
+        let (status, _) = request(&base, "GET", thumb_url, None, None).unwrap();
+        assert_eq!(status, 200, "the thumbnail loads");
+
+        let (status, head) = raw_get(&base, &view.url, "Range: bytes=0-3\r\n");
+        assert_eq!(status, 206, "{head}");
+        assert!(head.contains("Content-Range: bytes 0-3/12"), "{head}");
+        assert!(head.contains("Accept-Ranges: bytes"), "{head}");
+        let (status, head) = raw_get(&base, &view.url, "Range: bytes=99-\r\n");
+        assert_eq!(status, 416, "{head}");
+        assert!(head.contains("Content-Range: bytes */12"), "{head}");
         let tampered = view.url.replace("s=", "s=00");
         let (status, _) = request(&base, "GET", &tampered, None, None).unwrap();
         assert_eq!(status, 403, "a changed signature is refused");
@@ -3958,6 +4162,38 @@ mod tests {
         assert!(!dir.join("blobs").join(&id).exists(), "blob file is gone");
         drop(hub);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_and_webp_metadata_are_stripped() {
+        fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            out
+        }
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&chunk(b"IHDR", &[0; 13]));
+        png.extend_from_slice(&chunk(b"tEXt", b"GPS=-6.2,106.8"));
+        png.extend_from_slice(&chunk(b"IDAT", &[1, 2, 3]));
+        png.extend_from_slice(&chunk(b"IEND", &[]));
+        let cleaned = strip_png_metadata(&png);
+        assert!(!cleaned.windows(3).any(|w| w == b"GPS"), "GPS text chunk is gone");
+        assert!(cleaned.windows(4).any(|w| w == b"IHDR"));
+        assert!(cleaned.windows(4).any(|w| w == b"IDAT"));
+
+        let mut webp = b"RIFF\x00\x00\x00\x00WEBP".to_vec();
+        webp.extend_from_slice(b"EXIF");
+        webp.extend_from_slice(&4u32.to_le_bytes());
+        webp.extend_from_slice(b"GPS!");
+        webp.extend_from_slice(b"VP8 ");
+        webp.extend_from_slice(&2u32.to_le_bytes());
+        webp.extend_from_slice(&[9, 9]);
+        let cleaned = strip_webp_metadata(&webp);
+        assert!(!cleaned.windows(4).any(|w| w == b"EXIF"));
+        assert!(cleaned.windows(4).any(|w| w == b"VP8 "));
     }
 
     #[test]

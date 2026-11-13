@@ -312,10 +312,11 @@ Not there yet:
 - Anyone with the address can try to sign up until you set
   `FEATHER_SIGNUP=closed` or add `--invite CODE`. The first account can always
   be created.
-- Photos, voice notes and short videos up to 4 MB are supported. No thumbnails,
-  no transcoding and no calls. JPEG metadata (including GPS) is stripped before
-  storage; PNG and WebP metadata is not. Files live in `<data>/blobs` next to
-  `hub.json`; the backup command archives both.
+- Photos, voice notes and short videos up to 4 MB are supported, with
+  browser-made thumbnails, range requests for seeking, and metadata (EXIF/GPS,
+  PNG text, WebP EXIF) stripped before storage. No transcoding and no calls.
+  Files live in `<data>/blobs` next to `hub.json`; the backup command archives
+  both.
 
 For a trusted circle this is a reasonable small server. For strangers, public
 communities or sensitive material, it is not enough yet.

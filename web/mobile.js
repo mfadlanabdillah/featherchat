@@ -633,7 +633,8 @@
         const mime = m.blob.mime || '';
         const label = esc(m.blob.name || 'attachment');
         if (mime.startsWith('image/')) {
-          media = `<img class="media" src="${esc(m.blob.url)}" alt="${label}" loading="lazy">`;
+          const src = m.blob.thumb_url || m.blob.url;
+          media = `<a href="${esc(m.blob.url)}" target="_blank" rel="noopener"><img class="media" src="${esc(src)}" alt="${label}" loading="lazy"></a>`;
         } else if (mime.startsWith('audio/')) {
           media = `<audio class="media" controls preload="metadata" src="${esc(m.blob.url)}"></audio>`;
         } else if (mime.startsWith('video/')) {
@@ -700,6 +701,35 @@
     state.attachment = null;
     el.attachBar.classList.add('hidden');
   });
+  async function uploadBytes(blob, mime, name) {
+    const res = await fetch(
+      '/api/upload?mime=' + encodeURIComponent(mime) + '&name=' + encodeURIComponent(name),
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/octet-stream' },
+        body: blob,
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Upload failed');
+    return data.blob;
+  }
+
+  async function makeThumb(file) {
+    if (!file.type.startsWith('image/')) return null;
+    try {
+      const bitmap = await createImageBitmap(file);
+      const scale = Math.min(1, 480 / Math.max(bitmap.width, bitmap.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      return await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.72));
+    } catch (err) {
+      return null;
+    }
+  }
+
   el.fileInput.addEventListener('change', async () => {
     const file = el.fileInput.files && el.fileInput.files[0];
     el.fileInput.value = '';
@@ -709,19 +739,16 @@
     if (!/^(image|audio|video)\//.test(mime)) { toast('Photos, voice notes and video only'); return; }
     toast('Uploading…');
     try {
-      const res = await fetch(
-        '/api/upload?mime=' + encodeURIComponent(mime) + '&name=' + encodeURIComponent(file.name || 'file'),
-        {
-          method: 'POST',
-          headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/octet-stream' },
-          body: file,
-        }
-      );
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Upload failed');
-      state.attachment = data.blob;
+      const uploaded = await uploadBytes(file, mime, file.name || 'file');
+      const thumbFile = await makeThumb(file);
+      if (thumbFile) {
+        try {
+          uploaded.thumb = await uploadBytes(thumbFile, 'image/jpeg', 'thumb.jpg');
+        } catch (err) { /* a thumbnail is optional */ }
+      }
+      state.attachment = uploaded;
       el.attachName.textContent =
-        (data.blob.name || 'attachment') + ' · ' + Math.max(1, Math.ceil(data.blob.size / 1024)) + ' KB';
+        (uploaded.name || 'attachment') + ' · ' + Math.max(1, Math.ceil(uploaded.size / 1024)) + ' KB';
       el.attachBar.classList.remove('hidden');
     } catch (err) {
       toast(err.message);
@@ -748,6 +775,7 @@
           text,
           reply_to: reply ? reply.id : null,
           blob: attachment || null,
+          thumb: (attachment && attachment.thumb) || null,
         }),
       });
       state.lastKey = '';

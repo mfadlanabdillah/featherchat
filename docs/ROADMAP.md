@@ -49,20 +49,24 @@ E2E.
 
 **Do not** advertise this app as private against the server. It is not.
 
-## 3. Media works, production polish does not
+## 3. Media works, with limits
 
 **Now:** photos, voice notes and short videos up to 4 MB. Files are stored
 content-addressed in `<data>/blobs`, checked by magic bytes rather than by
 extension, served through short-lived HMAC-signed URLs, and deleted when the
-message is deleted. JPEG EXIF (including GPS) is removed before storage.
+message is deleted. JPEG EXIF, PNG text/EXIF chunks and WebP EXIF/XMP chunks are
+removed before storage. The browser makes a 480 px JPEG thumbnail before upload,
+so a chat list and chat view do not fetch full photos. `Range: bytes=` is
+supported, so audio and video can seek without downloading the whole file. The
+backup archive includes the blob folder.
 
 **Missing:**
-- Thumbnails and transcoding: a full-size photo is downloaded as-is, and a
-  4 MB video is sent whole.
-- EXIF removal for PNG and WebP (only JPEG is rewritten).
-- Blob quota is a flat 512 MB with no per-user fairness.
-- No range requests, so a long video cannot be streamed in pieces.
-- Calls (WebRTC) are not implemented at all.
+- No server-side transcoding: a 4 MB video is stored and sent as uploaded.
+- Quota is a flat 512 MB with no per-user fairness and no size report.
+- Range requests are single-range only (fine for players, not for parallel
+  download managers).
+- WebRTC calls: not implemented. Voice/video calls need signalling plus a TURN
+  relay; Cloudflare TURN or coturn are both extra infrastructure and credentials.
 
 ## 4. Known smaller limits
 

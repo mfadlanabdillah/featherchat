@@ -19,7 +19,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 SERVICE_NAME="feather"
 DEFAULT_PORT=8777
 DATA_DIR="/var/lib/feather"
