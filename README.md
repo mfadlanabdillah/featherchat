@@ -113,8 +113,9 @@ notes and real calls are not in linked chats yet.
 - Phones must be able to reach the hub. On the same Wi-Fi that is automatic; over
   the internet the hub needs a reachable address (the VPS setup).
 - Windows may ask to allow Feather through the firewall the first time you host.
-- The phone page needs the hub to be awake. There is no push notification or
-  offline queue yet.
+- The phone page needs the hub to be awake. There is a system notification while
+  the tab is open but hidden; a closed page or a sleeping phone still has no
+  push notification or offline queue.
 - The hub keeps the newest 2,000 messages per chat. Back up the JSON file; the
   installer adds a daily backup timer.
 - Accounts are a name and a PIN of at least 6 characters; there is no PIN recovery.
@@ -122,7 +123,8 @@ notes and real calls are not in linked chats yet.
   Signing out revokes the token on the server.
 - Sign-ups can be closed, or gated behind an invite code (`--invite CODE`).
 - Without end-to-end encryption, the server can read stored messages. Encrypt
-  the disk or keep the hub on a machine you trust.
+  the disk or keep the hub on a machine you trust. The honest list of what is
+  still missing (real push, media, E2E) is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Take a picture of the window
 

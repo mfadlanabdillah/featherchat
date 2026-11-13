@@ -22,6 +22,7 @@
     found: [],
     invite: '',
     results: null,
+    seen: {},
     installEvent: null,
     lastReadSent: {},
   };
@@ -47,6 +48,7 @@
     chatInfo: $('#chatInfo'),
     findForm: $('#findForm'), findName: $('#findName'),
     deleteAccount: $('#deleteAccount'), deleteAction: $('#deleteAction'),
+    notifyBtn: $('#notifyBtn'),
   };
 
   const EMOJIS = ['👍', '❤️', '😂', '😮', '🙏', '🔥'];
@@ -167,6 +169,8 @@
     state.snap = null;
     state.selected = null;
     state.found = [];
+    state.seen = {};
+    if (navigator.clearAppBadge) navigator.clearAppBadge().catch(() => {});
     stopPolling();
     showAuth('');
     history.replaceState(null, '', location.pathname);
@@ -192,6 +196,45 @@
     if (initial) {
       el.hubLine.textContent = (location.host || 'your space') + ' · your space';
       updateProfile();
+    }
+    notifyNew(snap, initial);
+  }
+
+  function updateBadge() {
+    if (!state.snap || !navigator.setAppBadge) return;
+    const unread = state.snap.convs.reduce((sum, c) => sum + (c.unread || 0), 0);
+    navigator.setAppBadge(unread).catch(() => {});
+  }
+
+  // Web notifications for the tab that is open but hidden. Delivery while the
+  // page is closed would need a service-worker push subscription; that is
+  // listed in docs/ROADMAP.md as the next step.
+  function notifyNew(snap, initial) {
+    const fresh = [];
+    for (const conv of snap.convs) {
+      const messages = conv.messages || [];
+      const previous = state.seen[conv.id] || 0;
+      const list = messages.filter((m) => m.id > previous && (!state.me || m.from !== state.me.id));
+      if (messages.length) {
+        state.seen[conv.id] = Math.max(previous, messages[messages.length - 1].id);
+      }
+      if (!initial && list.length) {
+        fresh.push({ conv, message: list[list.length - 1], count: list.length });
+      }
+    }
+    updateBadge();
+    if (initial || !document.hidden) return;
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    for (const item of fresh.slice(0, 3)) {
+      const note = new Notification(item.conv.title || item.message.from_name || 'Feather', {
+        body: item.count > 1 ? item.count + ' new messages' : item.message.text || 'New message',
+        tag: 'feather-' + item.conv.id,
+      });
+      note.onclick = () => {
+        window.focus();
+        openChat(item.conv.id);
+        note.close();
+      };
     }
   }
 
@@ -726,7 +769,26 @@
     el.profileName.textContent = state.me.name;
     el.profileSpace.textContent = (location.host || 'your space') + ' · your space';
     el.installBtn.classList.toggle('hidden', !state.installEvent);
+    const canNotify = 'Notification' in window;
+    const granted = canNotify && Notification.permission === 'granted';
+    el.notifyBtn.classList.toggle('hidden', !canNotify || granted);
+    el.notifyBtn.textContent = 'Enable message notifications';
   }
+
+  el.notifyBtn.addEventListener('click', async () => {
+    if (!('Notification' in window)) return;
+    try {
+      const permission = await Notification.requestPermission();
+      if (permission === 'granted') {
+        toast('Notifications on');
+        updateProfile();
+      } else {
+        toast('Notifications stay off');
+      }
+    } catch (err) {
+      toast('Could not ask for notifications');
+    }
+  });
 
   el.signOut.addEventListener('click', () => {
     closeSheets();
