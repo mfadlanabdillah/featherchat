@@ -4,26 +4,22 @@ This file is deliberately blunt. Feather 1.2.0 is hardened for a trusted circle
 (self-hosted, invite-only) but it is **not** a drop-in replacement for
 WhatsApp, Signal or Telegram yet. The gaps below are known, not accidental.
 
-## 1. Web notifications today, real push next
+## 1. Web Push is in; delivery polish is not
 
-**Now:** the phone page updates the instant a message arrives (long poll) and,
-while the page is open but hidden, it raises a system notification and sets the
-app badge. Enabling that is a button in the profile sheet.
+**Now:** the browser registers a Web Push subscription (VAPID + RFC 8291
+encryption), the hub stores it per account and device, and sends an encrypted
+notification for every new message to every other member. The service worker
+shows it with the sender as the title, opens the right chat on click, and the
+page also raises an in-tab notification while hidden.
 
-**Missing:** a notification when the page is closed or the phone is asleep.
-That needs a service worker with a Web Push subscription (RFC 8030/8291) and a
-VAPID key pair held by the hub.
-
-**Why it is not in 1.2.0:** the hub would need an encryption path
-(ECDH P-256 + HKDF + AES-128-GCM), a VAPID JWT signer, subscription storage and
-a delivery worker with retries. That is a sizeable, security-sensitive addition
-and it cannot be verified without a real device. Shipping untested crypto for
-notifications is worse than shipping none.
-
-**To add it:** `web-push` crate (or `ring` directly), one `push_subscriptions`
-section in `hub.json` per account+device, `POST /api/push/subscribe`, a worker
-that sends on new messages, and a `push` handler in `sw.js`. Test on one Android
-device and one iOS 16.4+ device before calling it done.
+**Limits:**
+- One try per message, no retry queue. A 404/410 from the push service removes
+  the dead subscription; other failures are logged and dropped.
+- iOS needs the page added to the home screen (iOS 16.4+) before Web Push works.
+- `FEATHER_VAPID_SUBJECT` should be set to a real `mailto:` for the operator;
+  the default `mailto:feather@localhost` is accepted by most services but is not
+  a contact address.
+- No per-chat mute or quiet hours yet.
 
 ## 2. No end-to-end encryption
 
@@ -53,24 +49,20 @@ E2E.
 
 **Do not** advertise this app as private against the server. It is not.
 
-## 3. Text only
+## 3. Media works, production polish does not
 
-**Now:** text, replies, reactions, read receipts, typing, groups, search,
-pagination, delete, invite-only sign-up.
+**Now:** photos, voice notes and short videos up to 4 MB. Files are stored
+content-addressed in `<data>/blobs`, checked by magic bytes rather than by
+extension, served through short-lived HMAC-signed URLs, and deleted when the
+message is deleted. JPEG EXIF (including GPS) is removed before storage.
 
-**Missing:** photos, voice notes, video, files, real calls.
-
-**Why:** media needs an upload path with a size cap, MIME sniffing, image
-re-encoding, per-message storage, authenticated delivery (a browser `<img>` cannot
-send a Bearer token, so it needs a signed short-lived URL) and quota cleanup. It
-is a feature sprint, not a hardening fix. Piping arbitrary bytes into a hub whose
-whole storage is one JSON file is how self-hosted chat apps get abused for file
-hosting.
-
-**Plan:** store blobs in `/var/lib/feather/blobs/<id>` with a content-addressed
-name, cap at 10 MB, allow `image/jpeg|png|webp` and `audio/webm|mp4` only, verify
-magic bytes, strip EXIF, serve through `/api/blob/<id>?token=<short-lived HMAC>`,
-and delete blobs when the message is deleted.
+**Missing:**
+- Thumbnails and transcoding: a full-size photo is downloaded as-is, and a
+  4 MB video is sent whole.
+- EXIF removal for PNG and WebP (only JPEG is rewritten).
+- Blob quota is a flat 512 MB with no per-user fairness.
+- No range requests, so a long video cannot be streamed in pieces.
+- Calls (WebRTC) are not implemented at all.
 
 ## 4. Known smaller limits
 
@@ -92,7 +84,8 @@ per-address and per-name login throttles; six-character PIN floor with salted
 200k-round hashing; invite codes and sign-up rate limit; contact-scoped
 directory plus explicit lookup; per-user message throttle and 2,000-message
 per-chat cap; atomic fsync writes and refusal to start on a corrupt store;
-message/account deletion; CSP and frame protection; long-poll delivery; 50-message
-snapshot window with backwards pagination; whole-history search; daily backup
-timer in the installer; 20 unit/integration tests plus a 21-check HTTP smoke
-test.
+message/account deletion; CSP and frame protection; long-poll delivery; Web Push
+(VAPID + RFC 8291) with dead-subscription cleanup; 50-message snapshot window
+with backwards pagination; whole-history search; daily backup timer in the
+installer; 23 unit/integration tests plus a 24-check HTTP smoke test and an
+11-check headless-browser test.

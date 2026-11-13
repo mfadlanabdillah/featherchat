@@ -19,7 +19,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 SERVICE_NAME="feather"
 DEFAULT_PORT=8777
 DATA_DIR="/var/lib/feather"
@@ -81,7 +81,7 @@ Usage:
   sudo bash deploy/install.sh [deploy] [options]
   bash deploy/install.sh status
   sudo bash deploy/install.sh backup
-  sudo bash deploy/install.sh restore --file /var/backups/feather/feather-....json
+  sudo bash deploy/install.sh restore --file /var/backups/feather/feather-....tar.gz
   sudo bash deploy/install.sh uninstall [--purge]
 
 Actions:
@@ -311,51 +311,72 @@ do_backup() {
     chmod 700 "$BACKUP_DIR"
     local stamp file n
     stamp="$(date +%Y-%m-%d-%H%M%S)"
-    file="${BACKUP_DIR}/feather-${stamp}.json"
+    file="${BACKUP_DIR}/feather-${stamp}.tar.gz"
     n=1
     while [ -e "$file" ]; do
-        file="${BACKUP_DIR}/feather-${stamp}-${n}.json"
+        file="${BACKUP_DIR}/feather-${stamp}-${n}.tar.gz"
         n=$((n + 1))
     done
 
     if systemctl cat "${SERVICE_NAME}.service" >/dev/null 2>&1; then
         [ -f "${DATA_DIR}/hub.json" ] || die "No message file at ${DATA_DIR}/hub.json yet."
-        install -m 600 "${DATA_DIR}/hub.json" "$file"
-    elif command -v docker >/dev/null 2>&1 && docker inspect feather-hub-1 >/dev/null 2>&1; then
-        ( cd "$APP_DIR" && compose exec -T hub cat /data/hub.json ) >"$file"
+        local parts=(hub.json)
+        [ -d "${DATA_DIR}/blobs" ] && parts+=(blobs)
+        tar -czf "$file" -C "$DATA_DIR" "${parts[@]}"
         chmod 600 "$file"
-        [ -s "$file" ] || die "The container returned an empty message file."
+    elif command -v docker >/dev/null 2>&1 && docker inspect feather-hub-1 >/dev/null 2>&1; then
+        ( cd "$APP_DIR" && compose exec -T hub sh -c 'cd /data && tar -czf - hub.json $( [ -d blobs ] && echo blobs )' ) >"$file"
+        chmod 600 "$file"
+        [ -s "$file" ] || die "The container returned an empty backup."
     else
         die "No running Feather found to back up."
     fi
 
     # Keep the newest 14; a small circle does not need a warehouse.
-    ls -1t "${BACKUP_DIR}"/feather-*.json 2>/dev/null | tail -n +15 | while read -r old; do rm -f -- "$old"; done || true
+    ls -1t "${BACKUP_DIR}"/feather-*.tar.gz "${BACKUP_DIR}"/feather-*.json 2>/dev/null | tail -n +15 | while read -r old; do rm -f -- "$old"; done || true
     ok "Backup written: $file"
-    note "Copy it somewhere else now and then. It contains every message."
+    note "Copy it somewhere else now and then. It contains every message and file."
 }
 
 do_restore() {
     require_root "$@"
     read_installed
-    [ -n "$RESTORE_FILE" ] || die "restore needs --file /path/to/feather-....json"
+    [ -n "$RESTORE_FILE" ] || die "restore needs --file /path/to/feather-....tar.gz"
     [ -f "$RESTORE_FILE" ] || die "No such backup: $RESTORE_FILE"
-    head -c 1 "$RESTORE_FILE" | grep -q '{' || die "That file does not look like a Feather message file."
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$RESTORE_FILE" \
-            || die "That backup is not valid JSON."
+
+    # Old backups are a bare hub.json; new ones are a tar with hub.json + blobs.
+    local is_tar=0
+    if tar -tzf "$RESTORE_FILE" >/dev/null 2>&1; then
+        tar -tzf "$RESTORE_FILE" | grep -qx 'hub.json' || die "That tar does not contain hub.json."
+        is_tar=1
+    else
+        head -c 1 "$RESTORE_FILE" | grep -q '{' || die "That file does not look like a Feather backup."
+        if command -v python3 >/dev/null 2>&1; then
+            python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$RESTORE_FILE" \
+                || die "That backup is not valid JSON."
+        fi
     fi
 
     if systemctl cat "${SERVICE_NAME}.service" >/dev/null 2>&1; then
         systemctl stop "$SERVICE_NAME"
-        install -m 600 "$RESTORE_FILE" "${DATA_DIR}/hub.json"
-        chown feather:feather "${DATA_DIR}/hub.json" 2>/dev/null || true
+        if [ "$is_tar" = 1 ]; then
+            tar -xzf "$RESTORE_FILE" -C "$DATA_DIR"
+            chown -R feather:feather "$DATA_DIR" 2>/dev/null || true
+            chmod 600 "${DATA_DIR}/hub.json"
+        else
+            install -m 600 "$RESTORE_FILE" "${DATA_DIR}/hub.json"
+            chown feather:feather "${DATA_DIR}/hub.json" 2>/dev/null || true
+        fi
         systemctl start "$SERVICE_NAME"
         wait_for 20 "hub" health_local || die "The hub did not come back after restore. Check journalctl -u feather."
-        ok "Restored into ${DATA_DIR}/hub.json and restarted."
+        ok "Restored into ${DATA_DIR} and restarted."
     elif command -v docker >/dev/null 2>&1 && docker inspect feather-hub-1 >/dev/null 2>&1; then
         ( cd "$APP_DIR" && compose stop hub >/dev/null )
-        ( cd "$APP_DIR" && compose run --rm --no-deps -T --entrypoint sh hub -c 'cat > /data/hub.json' ) <"$RESTORE_FILE"
+        if [ "$is_tar" = 1 ]; then
+            ( cd "$APP_DIR" && compose run --rm --no-deps -T --entrypoint sh hub -c 'tar -xzf - -C /data' ) <"$RESTORE_FILE"
+        else
+            ( cd "$APP_DIR" && compose run --rm --no-deps -T --entrypoint sh hub -c 'cat > /data/hub.json' ) <"$RESTORE_FILE"
+        fi
         ( cd "$APP_DIR" && compose start hub >/dev/null )
         sleep 2
         ( cd "$APP_DIR" && compose exec -T hub feather-hub --health >/dev/null ) \

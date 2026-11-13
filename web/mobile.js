@@ -23,6 +23,7 @@
     invite: '',
     results: null,
     seen: {},
+    attachment: null,
     installEvent: null,
     lastReadSent: {},
   };
@@ -49,6 +50,8 @@
     findForm: $('#findForm'), findName: $('#findName'),
     deleteAccount: $('#deleteAccount'), deleteAction: $('#deleteAction'),
     notifyBtn: $('#notifyBtn'),
+    attachBtn: $('#attachBtn'), fileInput: $('#fileInput'),
+    attachBar: $('#attachBar'), attachName: $('#attachName'), attachClear: $('#attachClear'),
   };
 
   const EMOJIS = ['👍', '❤️', '😂', '😮', '🙏', '🔥'];
@@ -148,6 +151,9 @@
     el.main.classList.remove('hidden');
     renderList();
     startPolling();
+    if ('Notification' in window && Notification.permission === 'granted') {
+      enablePush().catch(() => {});
+    }
   }
 
   function showAuth(message) {
@@ -162,6 +168,7 @@
     if (state.token) {
       const headers = { Authorization: 'Bearer ' + state.token };
       fetch('/api/logout', { method: 'POST', headers, keepalive: true }).catch(() => {});
+      disablePush();
     }
     localStorage.removeItem(TOKEN_KEY);
     state.token = '';
@@ -261,6 +268,57 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  // --------------------------------------------------------------- web push
+  function urlB64ToBytes(value) {
+    const padded = value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (value.length % 4)) % 4);
+    const raw = atob(padded);
+    return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+  }
+
+  function bytesToB64Url(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let text = '';
+    for (const byte of bytes) text += String.fromCharCode(byte);
+    return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  async function enablePush() {
+    if (!state.token) return false;
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) return false;
+    const registration = await navigator.serviceWorker.ready;
+    const key = (await api('/api/push/key')).key;
+    let subscription = await registration.pushManager.getSubscription();
+    if (!subscription) {
+      subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlB64ToBytes(key),
+      });
+    }
+    await api('/api/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify({
+        endpoint: subscription.endpoint,
+        p256dh: bytesToB64Url(subscription.getKey('p256dh')),
+        auth: bytesToB64Url(subscription.getKey('auth')),
+      }),
+    });
+    return true;
+  }
+
+  async function disablePush() {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+    try {
+      const registration = await navigator.serviceWorker.ready;
+      const subscription = await registration.pushManager.getSubscription();
+      if (!subscription) return;
+      await api('/api/push/unsubscribe', {
+        method: 'POST',
+        body: JSON.stringify({ endpoint: subscription.endpoint }),
+      }).catch(() => {});
+      await subscription.unsubscribe().catch(() => {});
+    } catch (err) { /* no subscription */ }
+  }
+
   // Long poll: the hub answers the moment something changes, so a message
   // arrives without waiting for a timer. A quiet client costs one request
   // every 25 seconds.
@@ -314,7 +372,11 @@
     let prefix = '';
     if (mine) prefix = 'You: ';
     else if (conv.group) prefix = (last.from_name || 'Someone') + ': ';
-    const text = last.text.replace(/\s+/g, ' ');
+    let text = last.text.replace(/\s+/g, ' ');
+    if (!text && last.blob) {
+      const mime = last.blob.mime || '';
+      text = mime.startsWith('image/') ? '[photo]' : mime.startsWith('audio/') ? '[voice note]' : '[video]';
+    }
     return prefix + text;
   }
 
@@ -448,6 +510,8 @@
   function closeChat() {
     state.selected = null;
     state.reply = null;
+    state.attachment = null;
+    el.attachBar.classList.add('hidden');
     el.chatView.classList.add('hidden');
     el.main.classList.remove('hidden');
     updateHash(null);
@@ -564,13 +628,26 @@
       const ticks = mine
         ? `<span class="tick${m.read ? '' : ' single'}">${m.read ? '✓✓' : '✓'}</span>`
         : '';
+      let media = '';
+      if (m.blob && m.blob.url) {
+        const mime = m.blob.mime || '';
+        const label = esc(m.blob.name || 'attachment');
+        if (mime.startsWith('image/')) {
+          media = `<img class="media" src="${esc(m.blob.url)}" alt="${label}" loading="lazy">`;
+        } else if (mime.startsWith('audio/')) {
+          media = `<audio class="media" controls preload="metadata" src="${esc(m.blob.url)}"></audio>`;
+        } else if (mime.startsWith('video/')) {
+          media = `<video class="media" controls preload="metadata" src="${esc(m.blob.url)}"></video>`;
+        }
+      }
 
       html += `
         <div class="msg-row ${mine ? 'out' : 'in'}">
           <div class="bubble" data-id="${m.id}">
             ${showSender ? `<p class="sender" style="color:${colorOf((findPerson(m.from) || {}).color)}">${esc(m.from_name)}</p>` : ''}
             ${quote}
-            <div class="text">${esc(m.text)}</div>
+            ${media}
+            ${m.text ? `<div class="text">${esc(m.text)}</div>` : ''}
             ${reactions}
             <div class="meta"><span class="time">${esc(clock(new Date(m.at * 1000)))}</span>${ticks}</div>
           </div>
@@ -618,19 +695,60 @@
 
   el.sendBtn.addEventListener('click', sendMessage);
 
+  el.attachBtn.addEventListener('click', () => el.fileInput.click());
+  el.attachClear.addEventListener('click', () => {
+    state.attachment = null;
+    el.attachBar.classList.add('hidden');
+  });
+  el.fileInput.addEventListener('change', async () => {
+    const file = el.fileInput.files && el.fileInput.files[0];
+    el.fileInput.value = '';
+    if (!file) return;
+    if (file.size > 4 * 1024 * 1024) { toast('Files must be 4 MB or smaller'); return; }
+    const mime = file.type || '';
+    if (!/^(image|audio|video)\//.test(mime)) { toast('Photos, voice notes and video only'); return; }
+    toast('Uploading…');
+    try {
+      const res = await fetch(
+        '/api/upload?mime=' + encodeURIComponent(mime) + '&name=' + encodeURIComponent(file.name || 'file'),
+        {
+          method: 'POST',
+          headers: { Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/octet-stream' },
+          body: file,
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Upload failed');
+      state.attachment = data.blob;
+      el.attachName.textContent =
+        (data.blob.name || 'attachment') + ' · ' + Math.max(1, Math.ceil(data.blob.size / 1024)) + ' KB';
+      el.attachBar.classList.remove('hidden');
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
   async function sendMessage() {
     const conv = findConv(state.selected);
     const text = el.draft.value.trim();
-    if (!conv || !text) return;
+    const attachment = state.attachment;
+    if (!conv || (!text && !attachment)) return;
     const reply = state.reply;
     el.draft.value = '';
     autoGrow();
     state.reply = null;
     el.replyBar.classList.add('hidden');
+    state.attachment = null;
+    el.attachBar.classList.add('hidden');
     try {
       await api('/api/message', {
         method: 'POST',
-        body: JSON.stringify({ conv: conv.id, text, reply_to: reply ? reply.id : null }),
+        body: JSON.stringify({
+          conv: conv.id,
+          text,
+          reply_to: reply ? reply.id : null,
+          blob: attachment || null,
+        }),
       });
       state.lastKey = '';
       await refresh();
@@ -644,6 +762,8 @@
       autoGrow();
       state.reply = reply;
       if (reply) showReplyBar(reply);
+      state.attachment = attachment;
+      if (attachment) el.attachBar.classList.remove('hidden');
       toast(err.message);
     }
   }
@@ -779,14 +899,15 @@
     if (!('Notification' in window)) return;
     try {
       const permission = await Notification.requestPermission();
-      if (permission === 'granted') {
-        toast('Notifications on');
-        updateProfile();
-      } else {
+      if (permission !== 'granted') {
         toast('Notifications stay off');
+        return;
       }
+      const subscribed = await enablePush();
+      toast(subscribed ? 'Notifications on, even when closed' : 'Browser cannot do push');
+      updateProfile();
     } catch (err) {
-      toast('Could not ask for notifications');
+      toast('Could not turn on notifications');
     }
   });
 
@@ -927,13 +1048,18 @@
 
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
+      navigator.serviceWorker.addEventListener('message', (event) => {
+        const wanted = event.data && event.data.openConv;
+        if (wanted) openChat(Number(wanted));
+      });
     }
 
-    // Deep link into a chat when the page reloads on #chat-N.
-    const m = /^#chat-(\d+)$/.exec(location.hash);
-    if (m && state.token) {
+    // Deep link into a chat from a notification or a reload (#chat-N, ?chat=N).
+    const query = new URLSearchParams(location.search);
+    const wanted = query.get('chat') || (/^#chat-(\d+)$/.exec(location.hash) || [])[1];
+    if (wanted && state.token) {
       setTimeout(() => {
-        const conv = findConv(Number(m[1]));
+        const conv = findConv(Number(wanted));
         if (conv) openChat(conv.id);
       }, 900);
     }

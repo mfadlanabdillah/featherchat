@@ -88,6 +88,7 @@ Use **Add to Home screen** in the phone browser to keep Feather one tap away.
 - Accounts with a name and PIN
 - Direct chats and group chats
 - Text messages, delivered through the hub
+- Photos, voice notes and short videos (4 MB each)
 - Typing indicators
 - Delivered / read receipts
 - Replies and emoji reactions
@@ -102,8 +103,8 @@ demonstration. Linked chats are the real ones.
 Carrier RCS is an operator service (it needs a mobile network's messaging
 infrastructure and a carrier agreement), so a standalone app cannot place real
 RCS messages. Feather instead implements the chat features people associate
-with RCS: typing, read receipts, replies, reactions and groups. Photos, voice
-notes and real calls are not in linked chats yet.
+with RCS: typing, read receipts, replies, reactions, groups, photos and voice
+notes. Real calls are not in linked chats yet.
 
 ## Limits worth knowing
 
@@ -113,18 +114,19 @@ notes and real calls are not in linked chats yet.
 - Phones must be able to reach the hub. On the same Wi-Fi that is automatic; over
   the internet the hub needs a reachable address (the VPS setup).
 - Windows may ask to allow Feather through the firewall the first time you host.
-- The phone page needs the hub to be awake. There is a system notification while
-  the tab is open but hidden; a closed page or a sleeping phone still has no
-  push notification or offline queue.
-- The hub keeps the newest 2,000 messages per chat. Back up the JSON file; the
-  installer adds a daily backup timer.
+- The phone page needs the hub to be awake. A closed page still gets a Web Push
+  notification once notifications are enabled; there is no offline queue, so a
+  message sent while the hub is down is not delivered later.
+- The hub keeps the newest 2,000 messages per chat and 512 MB of files. The
+  installer backs up `hub.json` plus the `blobs/` folder daily.
 - Accounts are a name and a PIN of at least 6 characters; there is no PIN recovery.
 - Sessions are random 256-bit tokens, stored hashed, and expire after 90 days.
   Signing out revokes the token on the server.
 - Sign-ups can be closed, or gated behind an invite code (`--invite CODE`).
 - Without end-to-end encryption, the server can read stored messages. Encrypt
   the disk or keep the hub on a machine you trust. The honest list of what is
-  still missing (real push, media, E2E) is in [docs/ROADMAP.md](docs/ROADMAP.md).
+  still missing (push edge cases, media polish, E2E) is in
+  [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Take a picture of the window
 

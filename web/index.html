@@ -106,7 +106,14 @@
       <button id="replyClose" class="icon-btn" aria-label="Cancel reply">✕</button>
     </div>
 
+    <div id="attachBar" class="attach-bar hidden">
+      <span id="attachName"></span>
+      <button id="attachClear" class="icon-btn" aria-label="Remove attachment">✕</button>
+    </div>
+
     <div class="composer">
+      <button id="attachBtn" class="icon-btn soft" aria-label="Attach a file">📎</button>
+      <input id="fileInput" type="file" accept="image/*,audio/*,video/*" hidden>
       <button id="emojiBtn" class="icon-btn soft" aria-label="Emoji">☺</button>
       <textarea id="draft" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
       <button id="sendBtn" class="send" aria-label="Send">

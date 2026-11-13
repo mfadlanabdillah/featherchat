@@ -278,8 +278,10 @@ address.
   The native install adds a daily `feather-backup.timer`; keep the newest 14.
 - **Messages are capped.** The hub keeps the newest 2,000 messages per chat and
   sends the newest 50 to a phone; older pages load on demand.
-- **No push notifications.** The page updates the moment a message arrives while
-  it is open, using a long poll. A sleeping phone does not wake up.
+- **Push notifications.** The page can register for Web Push; the hub sends an
+  encrypted notification for each new message to every other member, including
+  when the page is closed. iOS needs the page added to the home screen first.
+  Set `FEATHER_VAPID_SUBJECT=mailto:you@example.com` for the operator contact.
 - **One hub.** Accounts live on your server. There is no federation and no
   import from another messenger.
 - **No PIN recovery.** A forgotten PIN means making a new account. That is the
@@ -310,7 +312,10 @@ Not there yet:
 - Anyone with the address can try to sign up until you set
   `FEATHER_SIGNUP=closed` or add `--invite CODE`. The first account can always
   be created.
-- No media, voice notes or real calls in linked chats.
+- Photos, voice notes and short videos up to 4 MB are supported. No thumbnails,
+  no transcoding and no calls. JPEG metadata (including GPS) is stripped before
+  storage; PNG and WebP metadata is not. Files live in `<data>/blobs` next to
+  `hub.json`; the backup command archives both.
 
 For a trusted circle this is a reasonable small server. For strangers, public
 communities or sensitive material, it is not enough yet.

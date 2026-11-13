@@ -9,7 +9,7 @@ name: feather
 services:
   hub:
     build: .
-    image: feather-hub:1.2.0
+    image: feather-hub:1.3.0
     restart: unless-stopped
     environment:
       FEATHER_DATA: /data/hub.json

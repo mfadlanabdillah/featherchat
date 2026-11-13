@@ -15,6 +15,8 @@ Environment=FEATHER_DATA=/var/lib/feather/hub.json
 Environment=FEATHER_SIGNUP=open
 # Optional: require a code to create an account.
 # Environment=FEATHER_INVITE=change-me
+# Optional: operator contact for Web Push (VAPID).
+# Environment=FEATHER_VAPID_SUBJECT=mailto:you@example.com
 ExecStart=/usr/local/bin/feather-hub
 Restart=always
 RestartSec=2

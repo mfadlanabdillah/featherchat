@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use ring::signature::KeyPair;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The version the health endpoint reports and the server logs on start.
-pub const VERSION: &str = "1.2.0";
+pub const VERSION: &str = "1.3.0";
 
 // ---------------------------------------------------------------- data model
 
@@ -36,6 +37,19 @@ pub struct Reaction {
     pub emoji: String,
 }
 
+/// One browser or phone that agreed to receive Web Push. The keys come from
+/// the push subscription the browser created; the hub cannot read them back
+/// into anything else.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PushSub {
+    pub user: String,
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+    #[serde(default)]
+    pub created: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredMessage {
     pub id: u64,
@@ -47,6 +61,34 @@ pub struct StoredMessage {
     pub reply_to: Option<u64>,
     #[serde(default)]
     pub reactions: Vec<Reaction>,
+    #[serde(default)]
+    pub blob: Option<BlobRef>,
+}
+
+/// A photo, voice note or video that travels with one message.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlobRef {
+    pub id: String,
+    pub mime: String,
+    pub size: u64,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlobMeta {
+    pub id: String,
+    pub mime: String,
+    pub size: u64,
+    pub created: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BlobView {
+    pub url: String,
+    pub mime: String,
+    pub size: u64,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -76,6 +118,21 @@ pub struct Store {
     pub next_msg: u64,
     #[serde(default)]
     pub rev: u64,
+    /// Web Push subscriptions, one entry per browser or phone.
+    #[serde(default)]
+    pub push_subs: Vec<PushSub>,
+    /// VAPID signing key, generated on the first subscription. Kept in the
+    /// data file so an existing subscription keeps working after a restart.
+    #[serde(default)]
+    pub vapid_private: String,
+    #[serde(default)]
+    pub vapid_public: String,
+    /// Photo, voice and video files, content addressed on disk.
+    #[serde(default)]
+    pub blobs: Vec<BlobMeta>,
+    /// Signs short-lived blob URLs. Generated once per hub.
+    #[serde(default)]
+    pub blob_secret: String,
 }
 
 impl Store {
@@ -124,6 +181,8 @@ pub struct MsgView {
     pub reply_text: Option<String>,
     pub reactions: Vec<ReactionView>,
     pub read: bool,
+    #[serde(default)]
+    pub blob: Option<BlobView>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -194,9 +253,13 @@ const MSG_GAP: Duration = Duration::from_millis(800);
 const MSG_PER_MIN: u32 = 30;
 const MSG_KEEP_PER_CONV: usize = 2_000;
 const SNAPSHOT_MSGS: usize = 50;
+const MAX_UPLOAD: usize = 4 * 1024 * 1024;
+const MAX_BLOB_BYTES: u64 = 512 * 1024 * 1024;
 const SIGNUPS_PER_HOUR: u32 = 5;
 const LONG_POLL: Duration = Duration::from_secs(25);
 const MAX_CONNECTIONS: usize = 256;
+const PUSH_SUBS_PER_USER: usize = 5;
+const PUSH_TTL: u32 = 3600;
 
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -556,6 +619,7 @@ struct Inner {
     name_fails: HashMap<String, (u32, Instant)>,
     msg_rate: HashMap<String, Rate>,
     signup_rate: HashMap<String, Rate>,
+    blob_secret: String,
 }
 
 /// A small fixed window counter. One per user or address, dropped from memory
@@ -575,6 +639,16 @@ struct Shared {
     /// Threads currently serving a request. A long poll holds one for 25s, so
     /// a hard cap keeps a burst from spawning thousands of threads.
     open: std::sync::atomic::AtomicUsize,
+    /// Fire-and-forget queue for Web Push. Sending never blocks a message.
+    push_tx: std::sync::mpsc::Sender<PushJob>,
+}
+
+#[derive(Clone, Debug)]
+struct PushJob {
+    conv: u64,
+    from: String,
+    from_name: String,
+    text: String,
 }
 
 pub struct Hub {
@@ -660,7 +734,16 @@ impl Hub {
     /// signups. Returns once the listener is accepting connections.
     pub fn start_with(cfg: HubConfig) -> Result<Hub, String> {
         ensure_storage(&cfg.data_path)?;
-        let store = load_store(&cfg.data_path)?;
+        let mut store = load_store(&cfg.data_path)?;
+        let new_secret = store.blob_secret.is_empty();
+        if new_secret {
+            let mut bytes = [0u8; 32];
+            getrandom::fill(&mut bytes)
+                .map_err(|_| "No randomness for file links.".to_owned())?;
+            store.blob_secret = hex(&bytes);
+        }
+        let blob_secret = store.blob_secret.clone();
+        let (push_tx, push_rx) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 store,
@@ -670,13 +753,22 @@ impl Hub {
                 name_fails: HashMap::new(),
                 msg_rate: HashMap::new(),
                 signup_rate: HashMap::new(),
+                blob_secret,
             }),
             data_path: cfg.data_path.clone(),
             started: Instant::now(),
             signup_open: cfg.signup_open,
             invite: cfg.invite.clone(),
             open: std::sync::atomic::AtomicUsize::new(0),
+            push_tx,
         });
+        if new_secret {
+            save_store(&shared);
+        }
+        {
+            let worker = shared.clone();
+            std::thread::spawn(move || push_worker(worker, push_rx));
+        }
 
         let mut chosen = None;
         let mut last_err = String::new();
@@ -833,7 +925,7 @@ struct Request {
     method: String,
     path: String,
     token: Option<String>,
-    body: String,
+    body: Vec<u8>,
     /// Address reported by the tunnel. Only trusted when the TCP peer is
     /// loopback, which is how the hub listens behind Cloudflare.
     client_ip: Option<String>,
@@ -888,7 +980,12 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
             }
         }
     }
-    if content_length > 512 * 1024 {
+    let body_limit = if path.starts_with("/api/upload") {
+        MAX_UPLOAD
+    } else {
+        512 * 1024
+    };
+    if content_length > body_limit {
         return None;
     }
 
@@ -899,6 +996,9 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
             break;
         }
         body.extend_from_slice(&chunk[..n]);
+        if body.len() > body_limit {
+            return None;
+        }
     }
     body.truncate(content_length);
 
@@ -906,7 +1006,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         method,
         path,
         token,
-        body: String::from_utf8_lossy(&body).to_string(),
+        body,
         client_ip,
     })
 }
@@ -927,6 +1027,7 @@ fn serve_one(mut stream: TcpStream, shared: &Shared, peer: IpAddr) -> std::io::R
 
     let path = req.path.split('?').next().unwrap_or("/").to_owned();
     let query = req.path.split('?').nth(1).unwrap_or("");
+    let body_text = String::from_utf8_lossy(&req.body).to_string();
     if req.method == "OPTIONS" {
         return write_response(&mut stream, "204 No Content", "text/plain", b"");
     }
@@ -983,22 +1084,35 @@ fn serve_one(mut stream: TcpStream, shared: &Shared, peer: IpAddr) -> std::io::R
         ("GET", "/api/search") => {
             api_search(shared, req.token.as_deref(), query_value(query, "q"))
         }
-        ("POST", "/api/signup") => api_signup(shared, &req.body, &peer),
-        ("POST", "/api/login") => api_login(shared, &req.body, &peer),
-        ("POST", "/api/logout") => api_logout(shared, req.token.as_deref()),
-        ("POST", "/api/message") => api_message(shared, req.token.as_deref(), &req.body),
-        ("POST", "/api/read") => api_read(shared, req.token.as_deref(), &req.body),
-        ("POST", "/api/typing") => api_typing(shared, req.token.as_deref(), &req.body),
-        ("POST", "/api/conversation") => {
-            api_conversation(shared, req.token.as_deref(), &req.body)
+        ("POST", "/api/upload") => {
+            api_upload(shared, req.token.as_deref(), query, &req.body)
         }
-        ("POST", "/api/react") => api_react(shared, req.token.as_deref(), &req.body),
-        ("POST", "/api/lookup") => api_lookup(shared, req.token.as_deref(), &req.body),
+        ("GET", "/api/push/key") => api_push_key(shared),
+        ("POST", "/api/push/subscribe") => {
+            api_push_subscribe(shared, req.token.as_deref(), &body_text)
+        }
+        ("POST", "/api/push/unsubscribe") => {
+            api_push_unsubscribe(shared, req.token.as_deref(), &body_text)
+        }
+        ("POST", "/api/signup") => api_signup(shared, &body_text, &peer),
+        ("POST", "/api/login") => api_login(shared, &body_text, &peer),
+        ("POST", "/api/logout") => api_logout(shared, req.token.as_deref()),
+        ("POST", "/api/message") => api_message(shared, req.token.as_deref(), &body_text),
+        ("POST", "/api/read") => api_read(shared, req.token.as_deref(), &body_text),
+        ("POST", "/api/typing") => api_typing(shared, req.token.as_deref(), &body_text),
+        ("POST", "/api/conversation") => {
+            api_conversation(shared, req.token.as_deref(), &body_text)
+        }
+        ("POST", "/api/react") => api_react(shared, req.token.as_deref(), &body_text),
+        ("POST", "/api/lookup") => api_lookup(shared, req.token.as_deref(), &body_text),
         ("POST", "/api/delete-message") => {
-            api_delete_message(shared, req.token.as_deref(), &req.body)
+            api_delete_message(shared, req.token.as_deref(), &body_text)
         }
         ("POST", "/api/delete-account") => {
-            api_delete_account(shared, req.token.as_deref(), &req.body)
+            api_delete_account(shared, req.token.as_deref(), &body_text)
+        }
+        _ if req.method == "GET" && path.starts_with("/api/blob/") => {
+            api_blob(shared, &path, query)
         }
         _ => (
             "404 Not Found",
@@ -1284,10 +1398,674 @@ fn message_view(inner: &Inner, conv: &Conversation, m: &StoredMessage, me: &str)
             })
             .collect(),
         read,
+        blob: m.blob.as_ref().map(|b| {
+            let expires = now() + 3600;
+            BlobView {
+                url: format!(
+                    "/api/blob/{}?e={}&s={}",
+                    b.id,
+                    expires,
+                    blob_sign(&inner.blob_secret, &b.id, expires)
+                ),
+                mime: b.mime.clone(),
+                size: b.size,
+                name: b.name.clone(),
+            }
+        }),
+    }
+}
+
+fn blob_sign(secret: &str, id: &str, expires: i64) -> String {
+    hex(&hmac(secret.as_bytes(), format!("{id}:{expires}").as_bytes()))
+}
+
+fn blob_path(shared: &Shared, id: &str) -> PathBuf {
+    shared
+        .data_path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("blobs")
+        .join(id)
+}
+
+// --------------------------------------------------------------- web push
+//
+// RFC 8291 payload encryption and RFC 8292 VAPID, written against ring so the
+// hub keeps its "one small program" shape. No secret of the browser is ever
+// sent back to the hub; only the public key and the auth secret are stored.
+
+fn b64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4 + 2) / 3);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[n as usize & 63] as char);
+        }
+    }
+    out
+}
+
+fn b64url_decode(text: &str) -> Option<Vec<u8>> {
+    fn value(c: u8) -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a') as u32 + 26,
+            b'0'..=b'9' => (c - b'0') as u32 + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        })
+    }
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut buffer: u32 = 0;
+    let mut bits = 0;
+    for byte in text.bytes() {
+        if byte == b'=' {
+            break;
+        }
+        buffer = (buffer << 6) | value(byte)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    ring::hmac::sign(&key, data).as_ref().to_vec()
+}
+
+fn hkdf_expand(prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut block: Vec<u8> = Vec::new();
+    let mut counter = 1u8;
+    while out.len() < len {
+        let mut message = block.clone();
+        message.extend_from_slice(info);
+        message.push(counter);
+        block = hmac(prk, &message);
+        out.extend_from_slice(&block);
+        counter = counter.saturating_add(1);
+    }
+    out.truncate(len);
+    out
+}
+
+/// Creates the hub's VAPID signing key once and keeps it in the data file.
+fn ensure_vapid(store: &mut Store) -> Result<(Vec<u8>, String), String> {
+    if !store.vapid_private.is_empty() && !store.vapid_public.is_empty() {
+        if let Some(pkcs8) = b64url_decode(&store.vapid_private) {
+            return Ok((pkcs8, store.vapid_public.clone()));
+        }
+    }
+    let rng = ring::rand::SystemRandom::new();
+    let document = ring::signature::EcdsaKeyPair::generate_pkcs8(
+        &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        &rng,
+    )
+    .map_err(|_| "Could not create a push signing key.".to_owned())?;
+    let pkcs8 = document.as_ref().to_vec();
+    let pair = ring::signature::EcdsaKeyPair::from_pkcs8(
+        &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        &pkcs8,
+        &rng,
+    )
+    .map_err(|_| "Could not load the new push signing key.".to_owned())?;
+    let public = b64url(pair.public_key().as_ref());
+    store.vapid_private = b64url(&pkcs8);
+    store.vapid_public = public.clone();
+    Ok((pkcs8, public))
+}
+
+fn vapid_subject() -> String {
+    std::env::var("FEATHER_VAPID_SUBJECT")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "mailto:feather@localhost".to_owned())
+}
+
+/// `Authorization: vapid t=<jwt>,k=<public key>` for one push service origin.
+fn vapid_authorization(
+    pkcs8: &[u8],
+    public_key: &str,
+    audience: &str,
+) -> Option<String> {
+    let header = serde_json::json!({ "typ": "JWT", "alg": "ES256" });
+    let claims = serde_json::json!({
+        "aud": audience,
+        "exp": now() + 12 * 60 * 60,
+        "sub": vapid_subject(),
+    });
+    let signing_input = format!(
+        "{}.{}",
+        b64url(header.to_string().as_bytes()),
+        b64url(claims.to_string().as_bytes())
+    );
+    let rng = ring::rand::SystemRandom::new();
+    let pair = ring::signature::EcdsaKeyPair::from_pkcs8(
+        &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        pkcs8,
+        &rng,
+    )
+    .ok()?;
+    let signature = pair.sign(&rng, signing_input.as_bytes()).ok()?;
+    let token = format!("{signing_input}.{}", b64url(signature.as_ref()));
+    Some(format!("vapid t={token},k={public_key}"))
+}
+
+/// RFC 8291 / RFC 8188 single-record body: salt, record size, key id,
+/// AES-128-GCM ciphertext.
+fn encrypt_push(
+    payload: &[u8],
+    p256dh: &str,
+    auth_secret: &str,
+) -> Result<Vec<u8>, String> {
+    let user_public = b64url_decode(p256dh).ok_or_else(|| "Bad push key.".to_owned())?;
+    let auth = b64url_decode(auth_secret).ok_or_else(|| "Bad push secret.".to_owned())?;
+    if user_public.len() != 65 || auth.is_empty() {
+        return Err("Bad push keys.".to_owned());
+    }
+    let rng = ring::rand::SystemRandom::new();
+    let ephemeral = ring::agreement::EphemeralPrivateKey::generate(
+        &ring::agreement::ECDH_P256,
+        &rng,
+    )
+    .map_err(|_| "Could not create a push key.".to_owned())?;
+    let our_public = ephemeral
+        .compute_public_key()
+        .map_err(|_| "Could not create a push key.".to_owned())?;
+    let peer = ring::agreement::UnparsedPublicKey::new(
+        &ring::agreement::ECDH_P256,
+        &user_public,
+    );
+    let shared = ring::agreement::agree_ephemeral(ephemeral, &peer, |secret| secret.to_vec())
+        .map_err(|_| "Could not agree a push secret.".to_owned())?;
+
+    let mut key_info = b"WebPush: info\x00".to_vec();
+    key_info.extend_from_slice(&user_public);
+    key_info.extend_from_slice(our_public.as_ref());
+
+    let prk_key = hmac(&auth, &shared);
+    let ikm = hkdf_expand(&prk_key, &key_info, 32);
+
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(|_| "No randomness for push.".to_owned())?;
+    let prk = hmac(&salt, &ikm);
+    let cek = hkdf_expand(&prk, b"Content-Encoding: aes128gcm\x00", 16);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&hkdf_expand(&prk, b"Content-Encoding: nonce\x00", 12));
+
+    let mut plain = payload.to_vec();
+    plain.push(0x02);
+    let unbound = ring::aead::UnboundKey::new(&ring::aead::AES_128_GCM, &cek)
+        .map_err(|_| "Could not set up push encryption.".to_owned())?;
+    let key = ring::aead::LessSafeKey::new(unbound);
+    key.seal_in_place_append_tag(
+        ring::aead::Nonce::assume_unique_for_key(nonce),
+        ring::aead::Aad::empty(),
+        &mut plain,
+    )
+    .map_err(|_| "Could not encrypt the push message.".to_owned())?;
+
+    let mut body = Vec::with_capacity(16 + 4 + 1 + 65 + plain.len());
+    body.extend_from_slice(&salt);
+    body.extend_from_slice(&4096u32.to_be_bytes());
+    body.push(our_public.as_ref().len() as u8);
+    body.extend_from_slice(our_public.as_ref());
+    body.extend_from_slice(&plain);
+    Ok(body)
+}
+
+/// A minimal HTTPS POST, because a push request carries a binary body and its
+/// own headers. The TLS path is the same one the desktop client already uses.
+fn post_push(endpoint: &str, headers: &[(String, String)], body: &[u8]) -> Result<u16, String> {
+    let rest = endpoint
+        .strip_prefix("https://")
+        .ok_or_else(|| "Push endpoints must be https.".to_owned())?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let ep = endpoint_of(&format!("https://{authority}"))?;
+    let addr = (ep.host.as_str(), ep.port)
+        .to_socket_addrs()
+        .map_err(|_| "Bad push endpoint host.".to_owned())?
+        .next()
+        .ok_or_else(|| "Bad push endpoint host.".to_owned())?;
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .map_err(|e| format!("push connect: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let mut request = Vec::new();
+    request.extend_from_slice(
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    for (name, value) in headers {
+        request.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    request.extend_from_slice(b"\r\n");
+    request.extend_from_slice(body);
+
+    let raw = tls_exchange(stream, &request, &ep.host)?;
+    let head = String::from_utf8_lossy(&raw);
+    Ok(head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0))
+}
+
+fn push_worker(shared: Arc<Shared>, jobs: std::sync::mpsc::Receiver<PushJob>) {
+    while let Ok(job) = jobs.recv() {
+        let (keys, subscriptions) = {
+            let mut inner = shared.inner.lock().unwrap();
+            let keys = ensure_vapid(&mut inner.store).ok();
+            let mut subscriptions = Vec::new();
+            if let Some(conv) = inner.store.convs.iter().find(|c| c.id == job.conv) {
+                for member in &conv.members {
+                    if member == &job.from {
+                        continue;
+                    }
+                    subscriptions.extend(
+                        inner
+                            .store
+                            .push_subs
+                            .iter()
+                            .filter(|s| &s.user == member)
+                            .cloned(),
+                    );
+                }
+            }
+            (keys, subscriptions)
+        };
+        let Some((pkcs8, public_key)) = keys else {
+            continue;
+        };
+        for sub in subscriptions {
+            let rest = match sub.endpoint.strip_prefix("https://") {
+                Some(r) => r,
+                None => continue,
+            };
+            let audience = match rest.find('/') {
+                Some(i) => format!("https://{}", &rest[..i]),
+                None => format!("https://{rest}"),
+            };
+            let body_text: String = job.text.chars().take(120).collect();
+            let payload = serde_json::json!({
+                "title": job.from_name,
+                "body": body_text,
+                "conv": job.conv,
+                "tag": format!("feather-{}", job.conv),
+            })
+            .to_string();
+            let Ok(encrypted) = encrypt_push(payload.as_bytes(), &sub.p256dh, &sub.auth) else {
+                continue;
+            };
+            let Some(authorization) = vapid_authorization(&pkcs8, &public_key, &audience) else {
+                continue;
+            };
+            let headers = vec![
+                ("Content-Type".to_owned(), "application/octet-stream".to_owned()),
+                ("Content-Encoding".to_owned(), "aes128gcm".to_owned()),
+                ("TTL".to_owned(), PUSH_TTL.to_string()),
+                ("Urgency".to_owned(), "normal".to_owned()),
+                ("Authorization".to_owned(), authorization),
+            ];
+            match post_push(&sub.endpoint, &headers, &encrypted) {
+                Ok(code) if (200..300).contains(&code) => {}
+                Ok(404) | Ok(410) => {
+                    let mut inner = shared.inner.lock().unwrap();
+                    inner.store.push_subs.retain(|s| s.endpoint != sub.endpoint);
+                    drop(inner);
+                    save_store(&shared);
+                }
+                Ok(code) => eprintln!("feather: push endpoint answered {code}"),
+                Err(e) => eprintln!("feather: push failed: {e}"),
+            }
+        }
+    }
+}
+
+fn api_push_key(shared: &Shared) -> (&'static str, &'static str, Vec<u8>) {
+    let mut inner = shared.inner.lock().unwrap();
+    let key = match ensure_vapid(&mut inner.store) {
+        Ok((_, public)) => public,
+        Err(e) => return json_err(&e),
+    };
+    drop(inner);
+    save_store(shared);
+    json_ok(&serde_json::json!({ "key": key }).to_string())
+}
+
+#[derive(Deserialize)]
+struct PushSubReq {
+    endpoint: String,
+    p256dh: String,
+    auth: String,
+}
+
+fn api_push_subscribe(
+    shared: &Shared,
+    token: Option<&str>,
+    body: &str,
+) -> (&'static str, &'static str, Vec<u8>) {
+    let req: PushSubReq = match serde_json::from_str(body) {
+        Ok(r) => r,
+        Err(_) => return json_err("That subscription did not look right."),
+    };
+    if !req.endpoint.starts_with("https://") || req.endpoint.len() > 1000 {
+        return json_err("Push endpoints must be https.");
+    }
+    if req.p256dh.chars().count() > 200 || req.auth.chars().count() > 100 {
+        return json_err("That subscription did not look right.");
+    }
+    let mut inner = shared.inner.lock().unwrap();
+    let me = match auth_user(&mut inner, token) {
+        Some(m) => m,
+        None => return json_err("Please sign in again."),
+    };
+    if let Err(e) = ensure_vapid(&mut inner.store) {
+        return json_err(&e);
+    }
+    inner
+        .store
+        .push_subs
+        .retain(|s| !(s.user == me && s.endpoint == req.endpoint));
+    while inner.store.push_subs.iter().filter(|s| s.user == me).count() >= PUSH_SUBS_PER_USER {
+        let oldest = inner
+            .store
+            .push_subs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.user == me)
+            .min_by_key(|(_, s)| s.created)
+            .map(|(i, _)| i);
+        match oldest {
+            Some(i) => {
+                inner.store.push_subs.remove(i);
+            }
+            None => break,
+        }
+    }
+    inner.store.push_subs.push(PushSub {
+        user: me,
+        endpoint: req.endpoint,
+        p256dh: req.p256dh,
+        auth: req.auth,
+        created: now(),
+    });
+    inner.store.rev += 1;
+    drop(inner);
+    save_store(shared);
+    json_ok(r#"{"ok":true}"#)
+}
+
+fn api_push_unsubscribe(
+    shared: &Shared,
+    token: Option<&str>,
+    body: &str,
+) -> (&'static str, &'static str, Vec<u8>) {
+    #[derive(Deserialize)]
+    struct EndpointReq {
+        endpoint: String,
+    }
+    let Ok(req) = serde_json::from_str::<EndpointReq>(body) else {
+        return json_err("No endpoint given.");
+    };
+    let mut inner = shared.inner.lock().unwrap();
+    let me = match auth_user(&mut inner, token) {
+        Some(m) => m,
+        None => return json_err("Please sign in again."),
+    };
+    inner
+        .store
+        .push_subs
+        .retain(|s| !(s.user == me && s.endpoint == req.endpoint));
+    drop(inner);
+    save_store(shared);
+    json_ok(r#"{"ok":true}"#)
+}
+
+// ------------------------------------------------------------------ blobs
+
+fn allowed_blob_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/jpeg"
+            | "image/png"
+            | "image/webp"
+            | "image/gif"
+            | "audio/webm"
+            | "audio/ogg"
+            | "audio/mpeg"
+            | "audio/mp4"
+            | "video/mp4"
+            | "video/webm"
+    )
+}
+
+/// Trust the bytes, not the extension. A file that claims to be a PNG but is
+/// not one never reaches the blob folder.
+fn blob_magic_ok(mime: &str, body: &[u8]) -> bool {
+    match mime {
+        "image/jpeg" => body.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/png" => body.starts_with(&[0x89, b'P', b'N', b'G']),
+        "image/webp" => {
+            body.len() > 12 && &body[0..4] == b"RIFF" && &body[8..12] == b"WEBP"
+        }
+        "image/gif" => body.starts_with(b"GIF8"),
+        "audio/webm" | "video/webm" => body.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
+        "audio/ogg" => body.starts_with(b"OggS"),
+        "audio/mpeg" => {
+            body.starts_with(&[0xFF, 0xF1])
+                || body.starts_with(&[0xFF, 0xFB])
+                || body.starts_with(b"ID3")
+        }
+        "audio/mp4" | "video/mp4" => body.len() > 12 && &body[4..8] == b"ftyp",
+        _ => false,
+    }
+}
+
+/// Phones put GPS and device data in JPEG APP1/APP2 segments. Drop them before
+/// the file is stored, so a photo does not leak where it was taken. If the
+/// structure is not understood, keep the original bytes rather than corrupt it.
+fn strip_jpeg_metadata(bytes: &[u8]) -> Vec<u8> {
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return bytes.to_vec();
+    }
+    let mut out = vec![0xFF, 0xD8];
+    let mut i = 2usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i] != 0xFF {
+            return bytes.to_vec();
+        }
+        let marker = bytes[i + 1];
+        if marker == 0xDA {
+            out.extend_from_slice(&bytes[i..]);
+            return out;
+        }
+        let length = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        if length < 2 || i + 2 + length > bytes.len() {
+            return bytes.to_vec();
+        }
+        if !(0xE1..=0xEF).contains(&marker) {
+            out.extend_from_slice(&bytes[i..i + 2 + length]);
+        }
+        i += 2 + length;
+    }
+    bytes.to_vec()
+}
+
+fn dead_blobs(store: &Store) -> Vec<String> {
+    use std::collections::HashSet;
+    let referenced: HashSet<&str> = store
+        .msgs
+        .iter()
+        .filter_map(|m| m.blob.as_ref().map(|b| b.id.as_str()))
+        .collect();
+    store
+        .blobs
+        .iter()
+        .filter(|b| !referenced.contains(b.id.as_str()))
+        .map(|b| b.id.clone())
+        .collect()
+}
+
+fn forget_dead_blobs(store: &mut Store) -> Vec<String> {
+    let dead = dead_blobs(store);
+    if !dead.is_empty() {
+        store.blobs.retain(|b| !dead.contains(&b.id));
+    }
+    dead
+}
+
+fn remove_blob_files(shared: &Shared, ids: &[String]) {
+    for id in ids {
+        let _ = std::fs::remove_file(blob_path(shared, id));
+    }
+}
+
+fn api_upload(
+    shared: &Shared,
+    token: Option<&str>,
+    query: &str,
+    body: &[u8],
+) -> (&'static str, &'static str, Vec<u8>) {
+    let mime = query_value(query, "mime").unwrap_or_default().to_lowercase();
+    let name: String = url_decode(&query_value(query, "name").unwrap_or_default())
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    if !allowed_blob_mime(&mime) {
+        return json_err("Only photos, voice notes and short videos are allowed.");
+    }
+    if body.is_empty() || body.len() > MAX_UPLOAD {
+        return json_err("That file is empty or larger than 4 MB.");
+    }
+    if !blob_magic_ok(&mime, body) {
+        return json_err("Those bytes are not the file type they claim to be.");
+    }
+    let stored = if mime == "image/jpeg" {
+        strip_jpeg_metadata(body)
+    } else {
+        body.to_vec()
+    };
+    let id = hex(&Sha256::digest(&stored));
+    let mut inner = shared.inner.lock().unwrap();
+    if auth_user(&mut inner, token).is_none() {
+        return json_err("Please sign in again.");
+    }
+    let existing = inner.store.blobs.iter().find(|b| b.id == id).cloned();
+    let total: u64 = inner.store.blobs.iter().map(|b| b.size).sum();
+    if existing.is_none() && total + stored.len() as u64 > MAX_BLOB_BYTES {
+        return json_err("The space is out of room for files. Delete some media first.");
+    }
+    if existing.is_none() {
+        inner.store.blobs.push(BlobMeta {
+            id: id.clone(),
+            mime: mime.clone(),
+            size: stored.len() as u64,
+            created: now(),
+        });
+        inner.store.rev += 1;
+    }
+    drop(inner);
+
+    if existing.is_none() {
+        let path = blob_path(shared, &id);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let written = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&path)?;
+            file.write_all(&stored)?;
+            file.sync_all()
+        })();
+        if let Err(e) = written {
+            eprintln!("feather: could not store a file: {e}");
+            return json_err("Could not store that file.");
+        }
+    }
+    save_store(shared);
+    let reply = serde_json::json!({
+        "blob": { "id": id, "mime": mime, "size": stored.len(), "name": name }
+    });
+    json_ok(&reply.to_string())
+}
+
+fn api_blob(shared: &Shared, path: &str, query: &str) -> (&'static str, &'static str, Vec<u8>) {
+    let id = path.trim_start_matches("/api/blob/");
+    if id.len() != 64 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return ("404 Not Found", "application/json", br#"{"error":"Not found"}"#.to_vec());
+    }
+    let expires: i64 = match query_value(query, "e").and_then(|v| v.parse().ok()) {
+        Some(v) => v,
+        None => return ("403 Forbidden", "text/plain", b"Bad link".to_vec()),
+    };
+    let signature = query_value(query, "s").unwrap_or_default();
+    let (secret, meta) = {
+        let inner = shared.inner.lock().unwrap();
+        (
+            inner.blob_secret.clone(),
+            inner.store.blobs.iter().find(|b| b.id == id).cloned(),
+        )
+    };
+    if expires < now() {
+        return ("403 Forbidden", "text/plain", b"Link expired".to_vec());
+    }
+    let want = blob_sign(&secret, id, expires);
+    if !same_bytes(want.as_bytes(), signature.as_bytes()) {
+        return ("403 Forbidden", "text/plain", b"Bad link".to_vec());
+    }
+    let Some(meta) = meta else {
+        return ("404 Not Found", "application/json", br#"{"error":"Not found"}"#.to_vec());
+    };
+    match std::fs::read(blob_path(shared, id)) {
+        Ok(bytes) => ("200 OK", blob_mime_static(&meta.mime), bytes),
+        Err(_) => ("404 Not Found", "application/json", br#"{"error":"Not found"}"#.to_vec()),
+    }
+}
+
+fn blob_mime_static(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "image/jpeg",
+        "image/png" => "image/png",
+        "image/webp" => "image/webp",
+        "image/gif" => "image/gif",
+        "audio/webm" => "audio/webm",
+        "audio/ogg" => "audio/ogg",
+        "audio/mpeg" => "audio/mpeg",
+        "audio/mp4" => "audio/mp4",
+        "video/mp4" => "video/mp4",
+        "video/webm" => "video/webm",
+        _ => "application/octet-stream",
     }
 }
 
 fn api_health(shared: &Shared) -> (&'static str, &'static str, Vec<u8>) {
+
+
     let inner = shared.inner.lock().unwrap();
     let body = serde_json::json!({
         "ok": true,
@@ -1727,6 +2505,8 @@ struct SendReq {
     text: String,
     #[serde(default)]
     reply_to: Option<u64>,
+    #[serde(default)]
+    blob: Option<BlobRef>,
 }
 
 fn api_message(shared: &Shared, token: Option<&str>, body: &str) -> (&'static str, &'static str, Vec<u8>) {
@@ -1735,7 +2515,7 @@ fn api_message(shared: &Shared, token: Option<&str>, body: &str) -> (&'static st
         Err(_) => return json_err("The message was empty."),
     };
     let text = req.text.trim().to_owned();
-    if text.is_empty() {
+    if text.is_empty() && req.blob.is_none() {
         return json_err("Write something first.");
     }
     if text.len() > 4000 {
@@ -1759,6 +2539,28 @@ fn api_message(shared: &Shared, token: Option<&str>, body: &str) -> (&'static st
         _ => return json_err("That chat isn't available."),
     };
 
+    let blob = match &req.blob {
+        Some(b) => {
+            let known = inner.store.blobs.iter().any(|m| m.id == b.id);
+            if !known || !allowed_blob_mime(&b.mime) {
+                return json_err("That attachment is not available.");
+            }
+            Some(b.clone())
+        }
+        None => None,
+    };
+    let label = match blob.as_ref().map(|b| b.mime.as_str()) {
+        Some(m) if m.starts_with("image/") => "[photo]",
+        Some(m) if m.starts_with("audio/") => "[voice note]",
+        Some(m) if m.starts_with("video/") => "[video]",
+        _ => "",
+    };
+    let preview: String = if text.is_empty() {
+        label.to_owned()
+    } else {
+        text.chars().take(120).collect()
+    };
+    let from_name = display_name(&inner, &me);
     let id = inner.store.next_msg;
     inner.store.next_msg += 1;
     inner.store.msgs.push(StoredMessage {
@@ -1769,16 +2571,25 @@ fn api_message(shared: &Shared, token: Option<&str>, body: &str) -> (&'static st
         at: now(),
         reply_to: req.reply_to,
         reactions: Vec::new(),
+        blob,
     });
     // Keep the newest page per chat. The old global cap let one busy chat
     // push another chat's history out.
     trim_conversation(&mut inner.store, conv.id);
+    let dead = forget_dead_blobs(&mut inner.store);
     if let Some(c) = inner.store.convs.iter_mut().find(|c| c.id == conv.id) {
-        c.last_read.insert(me, id);
+        c.last_read.insert(me.clone(), id);
     }
     inner.store.rev += 1;
     drop(inner);
     save_store(shared);
+    remove_blob_files(shared, &dead);
+    let _ = shared.push_tx.send(PushJob {
+        conv: conv.id,
+        from: me,
+        from_name,
+        text: preview,
+    });
     json_ok(r#"{"ok":true}"#)
 }
 
@@ -1956,9 +2767,11 @@ fn api_delete_message(
         return json_err("You can only delete your own messages.");
     }
     inner.store.msgs.retain(|m| m.id != req.id);
+    let dead = forget_dead_blobs(&mut inner.store);
     inner.store.rev += 1;
     drop(inner);
     save_store(shared);
+    remove_blob_files(shared, &dead);
     json_ok(r#"{"ok":true}"#)
 }
 
@@ -1999,12 +2812,14 @@ fn api_delete_account(
     }
     inner.store.convs.retain(|c| c.members.len() >= 2);
     inner.store.msgs.retain(|m| m.from != me);
+    let dead = forget_dead_blobs(&mut inner.store);
     inner.store.users.retain(|u| u.id != me);
     inner.seen.remove(&me);
     inner.typing.retain(|k, _| !k.ends_with(&format!(":{me}")));
     inner.store.rev += 1;
     drop(inner);
     save_store(shared);
+    remove_blob_files(shared, &dead);
     json_ok(r#"{"ok":true}"#)
 }
 
@@ -2541,6 +3356,7 @@ mod tests {
             name_fails: HashMap::new(),
             msg_rate: HashMap::new(),
             signup_rate: HashMap::new(),
+            blob_secret: "test-secret".to_owned(),
         }
     }
 
@@ -2675,6 +3491,7 @@ mod tests {
                 at: 0,
                 reply_to: None,
                 reactions: Vec::new(),
+                blob: None,
             })
             .collect();
         store.msgs.push(StoredMessage {
@@ -2685,6 +3502,7 @@ mod tests {
             at: 0,
             reply_to: None,
             reactions: Vec::new(),
+            blob: None,
         });
         trim_conversation(&mut store, 7);
         assert_eq!(
@@ -2725,6 +3543,7 @@ mod tests {
                 at: id as i64,
                 reply_to: None,
                 reactions: Vec::new(),
+                blob: None,
             })
             .collect();
         let inner = inner_with(store);
@@ -2893,6 +3712,268 @@ mod tests {
         assert!(text.contains("first") && !text.contains("second"), "{text}");
         drop(hub);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------ web push
+
+    #[test]
+    fn a_push_payload_survives_the_rfc8291_round_trip() {
+        let rng = ring::rand::SystemRandom::new();
+        let ua_private =
+            ring::agreement::EphemeralPrivateKey::generate(&ring::agreement::ECDH_P256, &rng)
+                .unwrap();
+        let ua_public = ua_private.compute_public_key().unwrap();
+
+        let mut auth = [0u8; 16];
+        getrandom::fill(&mut auth).unwrap();
+        let payload = br#"{"title":"Ava","body":"hello phone","conv":7}"#;
+
+        let body = encrypt_push(
+            payload,
+            &b64url(ua_public.as_ref()),
+            &b64url(&auth),
+        )
+        .unwrap();
+
+        let salt = &body[0..16];
+        let record_size = u32::from_be_bytes(body[16..20].try_into().unwrap());
+        assert_eq!(record_size, 4096);
+        let id_len = body[20] as usize;
+        let as_public = &body[21..21 + id_len];
+        let ciphertext = &body[21 + id_len..];
+
+        let peer = ring::agreement::UnparsedPublicKey::new(
+            &ring::agreement::ECDH_P256,
+            as_public,
+        );
+        let shared = ring::agreement::agree_ephemeral(ua_private, &peer, |secret| secret.to_vec())
+            .unwrap();
+        let mut info = b"WebPush: info\x00".to_vec();
+        info.extend_from_slice(ua_public.as_ref());
+        info.extend_from_slice(as_public);
+        let ikm = hkdf_expand(&hmac(&auth, &shared), &info, 32);
+        let prk = hmac(salt, &ikm);
+        let cek = hkdf_expand(&prk, b"Content-Encoding: aes128gcm\x00", 16);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&hkdf_expand(&prk, b"Content-Encoding: nonce\x00", 12));
+
+        let mut plain = ciphertext.to_vec();
+        let key = ring::aead::LessSafeKey::new(
+            ring::aead::UnboundKey::new(&ring::aead::AES_128_GCM, &cek).unwrap(),
+        );
+        let opened = key
+            .open_in_place(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::empty(),
+                &mut plain,
+            )
+            .unwrap();
+        assert_eq!(opened.last(), Some(&0x02), "last-record delimiter");
+        assert_eq!(&opened[..opened.len() - 1], payload);
+    }
+
+    #[test]
+    fn a_vapid_token_verifies_with_the_public_key() {
+        let mut store = Store::new();
+        let (pkcs8, public) = ensure_vapid(&mut store).unwrap();
+        assert_eq!(b64url_decode(&public).unwrap().len(), 65);
+        let authorization =
+            vapid_authorization(&pkcs8, &public, "https://push.example.com").unwrap();
+        let token = authorization
+            .strip_prefix("vapid t=")
+            .and_then(|rest| rest.split(',').next())
+            .expect("vapid header shape");
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        let signature = b64url_decode(parts[2]).unwrap();
+        assert_eq!(signature.len(), 64, "ES256 raw signature");
+        let key = ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_FIXED,
+            b64url_decode(&public).unwrap(),
+        );
+        key.verify(signing_input.as_bytes(), &signature)
+            .expect("VAPID signature must verify");
+        let claims: serde_json::Value = serde_json::from_slice(
+            &b64url_decode(parts[1]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claims["aud"], "https://push.example.com");
+        assert!(claims["exp"].as_i64().unwrap() > now());
+    }
+
+    #[test]
+    fn a_browser_can_subscribe_and_unsubscribe() {
+        let (hub, base, dir) = test_hub("push", true, "");
+        let ava = HubClient::signup(&base, "Ava", "123456").unwrap();
+        let (status, text) = request(&base, "GET", "/api/push/key", None, None).unwrap();
+        assert_eq!(status, 200);
+        let key = serde_json::from_str::<serde_json::Value>(&text).unwrap()["key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(b64url_decode(&key).unwrap().len(), 65);
+
+        let subscription = serde_json::json!({
+            "endpoint": "https://push.example.com/send/abc",
+            "p256dh": key,
+            "auth": "AAAAAAAAAAAAAAAAAAAAAA",
+        })
+        .to_string();
+        let (status, text) = request(
+            &base,
+            "POST",
+            "/api/push/subscribe",
+            None,
+            Some(&subscription),
+        )
+        .unwrap();
+        assert_eq!(status, 400, "an anonymous subscribe must fail: {text}");
+
+        let (status, _) = request(
+            &base,
+            "POST",
+            "/api/push/subscribe",
+            Some(&ava.token),
+            Some(&subscription),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        let saved = std::fs::read_to_string(dir.join("hub.json")).unwrap();
+        assert!(saved.contains("push.example.com"));
+        assert!(saved.contains("vapid_private"));
+
+        let body = serde_json::json!({ "endpoint": "https://push.example.com/send/abc" }).to_string();
+        let (status, _) = request(
+            &base,
+            "POST",
+            "/api/push/unsubscribe",
+            Some(&ava.token),
+            Some(&body),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        let saved = std::fs::read_to_string(dir.join("hub.json")).unwrap();
+        assert!(!saved.contains("push.example.com"));
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------- media
+
+    fn raw_post(base: &str, path: &str, token: &str, body: &[u8]) -> (u16, String) {
+        let mut stream = TcpStream::connect(base).unwrap();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: {base}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        stream.write_all(body).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (status, text)
+    }
+
+    #[test]
+    fn a_photo_round_trips_through_a_signed_link() {
+        let (hub, base, dir) = test_hub("media", true, "");
+        let ava = HubClient::signup(&base, "Ava", "123456").unwrap();
+        let ben = HubClient::signup(&base, "Ben", "567890").unwrap();
+        let conv = ava.create_conv(&[ben.me.id.clone()], "").unwrap();
+
+        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        let (status, text) = raw_post(
+            &base,
+            "/api/upload?mime=image/png&name=tiny.png",
+            &ava.token,
+            &png,
+        );
+        assert_eq!(status, 200, "{text}");
+        let payload = text.split_once("\r\n\r\n").unwrap().1;
+        let uploaded: serde_json::Value = serde_json::from_str(payload).unwrap();
+        let id = uploaded["blob"]["id"].as_str().unwrap().to_owned();
+        assert!(dir.join("blobs").join(&id).exists());
+
+        let message = serde_json::json!({
+            "conv": conv,
+            "text": "",
+            "blob": { "id": id, "mime": "image/png", "size": png.len(), "name": "tiny.png" }
+        })
+        .to_string();
+        let (status, text) = request(
+            &base,
+            "POST",
+            "/api/message",
+            Some(&ava.token),
+            Some(&message),
+        )
+        .unwrap();
+        assert_eq!(status, 200, "{text}");
+
+        let snap = ava.snapshot().unwrap();
+        let view = snap.convs[0].messages[0]
+            .blob
+            .as_ref()
+            .expect("the snapshot carries the blob");
+        assert_eq!(view.mime, "image/png");
+        assert!(view.url.starts_with("/api/blob/"));
+
+        let (status, _) = request(&base, "GET", &view.url, None, None).unwrap();
+        assert_eq!(status, 200, "a signed link loads without a token");
+        let tampered = view.url.replace("s=", "s=00");
+        let (status, _) = request(&base, "GET", &tampered, None, None).unwrap();
+        assert_eq!(status, 403, "a changed signature is refused");
+
+        // The file type must be honest, and unrelated files are refused.
+        let (status, _) = raw_post(&base, "/api/upload?mime=image/png", &ava.token, b"not a png");
+        assert_eq!(status, 400);
+        let (status, _) = raw_post(
+            &base,
+            "/api/upload?mime=application/zip",
+            &ava.token,
+            &png,
+        );
+        assert_eq!(status, 400);
+
+        // Deleting the message deletes the file too.
+        let message_id = snap.convs[0].messages[0].id;
+        let body = serde_json::json!({ "id": message_id }).to_string();
+        let (status, _) = request(
+            &base,
+            "POST",
+            "/api/delete-message",
+            Some(&ava.token),
+            Some(&body),
+        )
+        .unwrap();
+        assert_eq!(status, 200);
+        assert!(!dir.join("blobs").join(&id).exists(), "blob file is gone");
+        drop(hub);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jpeg_metadata_is_stripped_before_storage() {
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x08]); // APP1 / EXIF
+        jpeg.extend_from_slice(b"Exif\x00\x00");
+        jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00]); // APP0 / JFIF
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0x01, 0x02, 0xFF, 0xD9]);
+        let cleaned = strip_jpeg_metadata(&jpeg);
+        assert!(
+            !cleaned.windows(4).any(|w| w == b"Exif"),
+            "EXIF block must be gone"
+        );
+        assert!(cleaned.windows(2).any(|w| w == [0xFF, 0xE0]), "JFIF is kept");
+        assert_eq!(&cleaned[cleaned.len() - 2..], &[0xFF, 0xD9]);
     }
 }
 

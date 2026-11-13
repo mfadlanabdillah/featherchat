@@ -393,3 +393,13 @@ button { cursor: pointer; border: 0; background: none; }
   #app { height: calc(100dvh - 32px); margin: 16px auto; border-radius: 22px; }
   .auth-screen { border-radius: 22px; }
 }
+
+.media { display: block; max-width: 100%; border-radius: 10px; margin-bottom: 6px; }
+audio.media { width: 240px; }
+video.media { max-height: 320px; }
+.attach-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin: 0 12px 6px; padding: 7px 10px; border-radius: 10px;
+  background: var(--panel-2); color: var(--weak); font-size: 12.5px;
+}
+.attach-bar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

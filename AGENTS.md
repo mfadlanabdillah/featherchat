@@ -147,8 +147,9 @@ sudo bash deploy/install.sh uninstall              # remove, keep messages
 sudo bash deploy/install.sh uninstall --purge      # remove everything
 ```
 
-Backups go to `/var/backups/feather/` and the newest 14 are kept. The file
-contains every message and account; treat it as private. Copy it off the server
+Backups go to `/var/backups/feather/` as `feather-*.tar.gz` and the newest 14
+are kept. Each archive contains every message, account and uploaded file; treat
+it as private. Copy it off the server
 now and then.
 
 Native logs: `journalctl -u feather -f`.
